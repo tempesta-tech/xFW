@@ -33,7 +33,7 @@ enum XfwTrafficStat {
 	XFW_SYNCOOKIE_FAILED,
 	XFW_SCRUB_SYN_DROP_BLOCKED,
 	XFW_SCRUB_SYN_DROP_PASSED,
-
+	XFW_SYNPROXY_RECEIVED,
 	XFW_TRAFFIC_STAT_MAX
 };
 
@@ -98,6 +98,8 @@ static const struct XfwStatInfo xfw_traffic_stats[] = {
 						   "SYNs blocked by 'tcp_syn_drop'"},
 	[XFW_SCRUB_SYN_DROP_PASSED]		= {"xfw_syn_drop_passed",
 						   "SYNs passed 'tcp_syn_drop' validation"},
+	[XFW_SYNPROXY_RECEIVED]			= {"xfw_synproxy_received",
+						   "Gateway ACK with valid SYN proxy cookie"},
 };
 XFW_STAT_ARRAY_ASSERT(xfw_traffic_stats, XFW_TRAFFIC_STAT_MAX);
 
