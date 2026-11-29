@@ -4,13 +4,14 @@
  * SPDX-FileCopyrightText: © 2026 Tempesta Technologies, Inc.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
-#include <chrono>
-#include <fstream>
-#include <sys/utsname.h>
 #include <arpa/inet.h>
+#include <sys/utsname.h>
+
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <fstream>
 
 #include "../../lib/log.hh"
 #include "../../lib/error.hh"
@@ -247,8 +248,9 @@ BpfMapsManager::set_tcp_flag_rule(const std::optional<XfwConfig::TcpFlagFilter> 
 		new_rule.action = XFW_ACTION_RATE_LIMIT;
 		new_rule.rlimit.named_idx = new_filter.value().ratelimit_index_;
 	}
-	else
+	else {
 		new_rule.action = XFW_ACTION_ALLOW;
+	}
 
 	IndexPoolTransaction tx{ ratelimit_index_pool_ };
 	reconcile_ratelimit_bucket(&new_rule, &cfg.rules.tcp_flags[flag], tx);
@@ -273,7 +275,8 @@ BpfMapsManager::set_tcp_anomaly_rule(const XfwConfig::TcpAnomalyFilter &filter)
 		filter.syn_with_seqno_.value_or(0);
 
 	using BitsetT = std::decay_t<decltype(filter.bad_flags_)>;
-	static_assert(BitsetT::byte_size() == sizeof(cfg.rules.tcp_anomaly.bad_flags.data),
+	static_assert(BitsetT::byte_size()
+		      == sizeof(cfg.rules.tcp_anomaly.bad_flags.data),
 		      "Bitset size mismatch");
 	std::memcpy(cfg.rules.tcp_anomaly.bad_flags.data,
 		    filter.bad_flags_.raw().data(),
@@ -327,7 +330,8 @@ BpfMapsManager::set_simple_rules(const XfwConfig &config)
 		? config.ip_proto_filter_->protocols_
 		: default_protocols;
 
-	std::memcpy(cfg.rules.ip_proto.protocols.data, s.raw().data(), s.byte_size());
+	std::memcpy(cfg.rules.ip_proto.protocols.data, s.raw().data(),
+		    s.byte_size());
 
 	cfg.rules.evaluation_mode.enabled = config.evaluation_mode_.enabled_;
 	cfg.rules.tcp_auth.enabled = config.auth_filter_.enabled_;
@@ -354,16 +358,19 @@ BpfMapsManager::set_src_rules(const XfwConfig::NetIps &rules,
 	// If an IP appears more than once in the user-defined collection,
 	// it's a configuration error — duplicates in user rules are not allowed.
 	//
-	// However, if an IP from the geo-based rules also exists in the user-defined
-	// rules, the user rule should override the geo rule.
+	// However, if an IP from the geo-based rules also exists in the
+	// user-defined rules, the user rule should override the geo rule.
 	//
 	// That's why we process user-defined IP rules first — geo rules are less
 	// important and can be ignored if a conflict occurs.
 	for (auto& it: rules) {
-		XfwSrcRule r(it.second.flags_.isAllowed_, it.second.ratelimit_index_);
+		XfwSrcRule r(it.second.flags_.isAllowed_,
+			     it.second.ratelimit_index_);
 		for (auto &rule: it.second.net4s_) {
 			XfwIpv4LpmKey key = {rule.prefixlen_, rule.addr_};
-			SrcRules::Ipv4ShadowMap::Snapshot &map = it.second.flags_.isTcp_ ? rules4_tcp : rules4_udp;
+			SrcRules::Ipv4ShadowMap::Snapshot &map
+				= it.second.flags_.isTcp_
+				  ? rules4_tcp : rules4_udp;
 			auto [ign, inserted] = map.try_emplace(key, r);
 			if (!inserted)
 				throw Except("Ip address {} already exist. ",
@@ -373,7 +380,9 @@ BpfMapsManager::set_src_rules(const XfwConfig::NetIps &rules,
 		for (auto &rule: it.second.net6s_) {
 			XfwIpv6LpmKey key = {rule.prefixlen_, { rule.addr_[0],
 				rule.addr_[1], rule.addr_[2], rule.addr_[3] }};
-			SrcRules::Ipv6ShadowMap::Snapshot &map = it.second.flags_.isTcp_ ? rules6_tcp : rules6_udp;
+			SrcRules::Ipv6ShadowMap::Snapshot &map
+				= it.second.flags_.isTcp_
+				  ? rules6_tcp : rules6_udp;
 			auto [ign, inserted] = map.try_emplace(key, r);
 			if (!inserted)
 				throw Except("Ip address {} already exist. ",
@@ -381,7 +390,9 @@ BpfMapsManager::set_src_rules(const XfwConfig::NetIps &rules,
 					     ipv6_to_string(key.addr));
 		}
 		for (auto &port: it.second.ports_) {
-			SrcRules::PortShadowMap::Snapshot &map = it.second.flags_.isTcp_ ? port_rules_tcp : port_rules_udp;
+			SrcRules::PortShadowMap::Snapshot &map
+				= it.second.flags_.isTcp_
+				  ? port_rules_tcp : port_rules_udp;
 			auto [ign, inserted] = map.try_emplace(port, r);
 			if (!inserted)
 				throw Except("Rule for port {} already exist. ",
@@ -390,11 +401,14 @@ BpfMapsManager::set_src_rules(const XfwConfig::NetIps &rules,
 	}
 
 	for (auto& it: rules) {
-		XfwSrcRule r(it.second.flags_.isAllowed_, it.second.ratelimit_index_);
+		XfwSrcRule r(it.second.flags_.isAllowed_,
+			     it.second.ratelimit_index_);
 		for (auto &net: it.second.nets_) {
 			for (auto &rule: net.net4s_) {
 				XfwIpv4LpmKey key = {rule.prefixlen_, rule.addr_};
-				SrcRules::Ipv4ShadowMap::Snapshot &map = it.second.flags_.isTcp_ ? rules4_tcp : rules4_udp;
+				SrcRules::Ipv4ShadowMap::Snapshot &map
+					= it.second.flags_.isTcp_
+					  ? rules4_tcp : rules4_udp;
 				auto [ign, inserted] = map.try_emplace(key, r);
 				if (!inserted)
 					TE_INF("Ip address {} already exist, skip"
@@ -402,8 +416,13 @@ BpfMapsManager::set_src_rules(const XfwConfig::NetIps &rules,
 					       ipv4_to_string(key.addr));
 			}
 			for (auto &rule: net.net6s_) {
-				XfwIpv6LpmKey key = {rule.prefixlen_, { rule.addr_[0],
-					rule.addr_[1], rule.addr_[2], rule.addr_[3] }};
+				XfwIpv6LpmKey key = { rule.prefixlen_,
+						      { rule.addr_[0],
+							rule.addr_[1],
+							rule.addr_[2],
+							rule.addr_[3]
+						      }
+						    };
 				SrcRules::Ipv6ShadowMap::Snapshot &map
 					= it.second.flags_.isTcp_
 					  ? rules6_tcp
@@ -559,7 +578,8 @@ BpfMapsManager::set_dst_rules(const XfwConfig::NetIps &rules,
 					     ipv4_to_string(rule.addr_));
 		}
 		for (auto &rule: it.second.net6s_) {
-			std::memcpy(key.addr.addr32, rule.addr_, sizeof(key.addr.addr32));
+			std::memcpy(key.addr.addr32, rule.addr_,
+				    sizeof(key.addr.addr32));
 			key.port = rule.port_;
 			reconcile_ratelimit_bucket(&r, find_ptr(active_map, key), tx);
 			auto [ign, inserted] = new_rules.try_emplace(key, r);
@@ -612,7 +632,8 @@ BpfMapsManager::set_prot_net_settings(const XfwConfig::NetIps &rules)
 			XfwIpv4LpmKey key = {rule.prefixlen_, rule.addr_};
 			auto [ign, inserted] = prot_net4.try_emplace(key, xfw_dummy_value);
 			if (!inserted)
-				throw Except("Protected net ip address {} already exist. ",
+				throw Except("Protected net ip address {}"
+					     " already exist. ",
 					     "Check the configuration.",
 					     ipv4_to_string(key.addr));
 		}
@@ -621,7 +642,8 @@ BpfMapsManager::set_prot_net_settings(const XfwConfig::NetIps &rules)
 				rule.addr_[1], rule.addr_[2], rule.addr_[3] }};
 			auto [ign, inserted] = prot_net6.try_emplace(key, xfw_dummy_value);
 			if (!inserted)
-				throw Except("Protected net ip address {} already exist. ",
+				throw Except("Protected net ip address {}"
+					     " already exist. ",
 					     "Check the configuration.",
 					     ipv6_to_string(key.addr));
 		}
@@ -676,7 +698,8 @@ void
 fill_synproxy_map(const char *name, const XfwConfig::SynproxyFilter &selectors,
 		  bool ipv6)
 {
-	auto fd = open_synproxy_map(name, sizeof(Key), sizeof(uint8_t), BPF_MAP_TYPE_LPM_TRIE);
+	auto fd = open_synproxy_map(name, sizeof(Key), sizeof(uint8_t),
+				    BPF_MAP_TYPE_LPM_TRIE);
 	Key key{};
 	while (bpf_map_get_next_key(fd.get(), nullptr, &key) == 0)
 		verify(bpf_map_delete_elem(fd.get(), &key) == 0,
@@ -721,12 +744,14 @@ BpfMapsManager::synproxy_generation()
 
 void
 BpfMapsManager::stage_synproxy(uint64_t generation,
-	const XfwConfig::SynproxyFilter &active,
-	const XfwConfig::SynproxyFilter &retired, uint64_t retired_until_ns)
+			       const XfwConfig::SynproxyFilter &active,
+			       const XfwConfig::SynproxyFilter &retired,
+			       uint64_t retired_until_ns)
 {
 	verify(active.size() <= XFW_SYNPROXY_MAX_TARGETS
 	       && retired.size() <= XFW_SYNPROXY_MAX_RETIRED,
 	       "SYN-proxy selector limit exceeded");
+
 	const bool slot = generation & 1;
 	verify(slot != (synproxy_generation() & 1),
 	       "Cannot stage SYN-proxy selectors in the active slot");
@@ -737,20 +762,25 @@ BpfMapsManager::stage_synproxy(uint64_t generation,
 	}
 	fill_synproxy_map<XfwSynproxyKey4>(slot
 		? SHADOW_MAP_STR(MAP_SYNPROXY_4_BASENAME, MAP_SECONDARY_IDX)
-		: SHADOW_MAP_STR(MAP_SYNPROXY_4_BASENAME, MAP_PRIMARY_IDX), active, false);
+		: SHADOW_MAP_STR(MAP_SYNPROXY_4_BASENAME, MAP_PRIMARY_IDX),
+		active, false);
 	fill_synproxy_map<XfwSynproxyKey6>(slot
 		? SHADOW_MAP_STR(MAP_SYNPROXY_6_BASENAME, MAP_SECONDARY_IDX)
-		: SHADOW_MAP_STR(MAP_SYNPROXY_6_BASENAME, MAP_PRIMARY_IDX), active, true);
+		: SHADOW_MAP_STR(MAP_SYNPROXY_6_BASENAME, MAP_PRIMARY_IDX),
+		active, true);
 	fill_synproxy_map<XfwSynproxyKey4>(slot
 		? SHADOW_MAP_STR(MAP_SYNPROXY_ACK_4_BASENAME, MAP_SECONDARY_IDX)
-		: SHADOW_MAP_STR(MAP_SYNPROXY_ACK_4_BASENAME, MAP_PRIMARY_IDX), ack, false);
+		: SHADOW_MAP_STR(MAP_SYNPROXY_ACK_4_BASENAME, MAP_PRIMARY_IDX),
+		ack, false);
 	fill_synproxy_map<XfwSynproxyKey6>(slot
 		? SHADOW_MAP_STR(MAP_SYNPROXY_ACK_6_BASENAME, MAP_SECONDARY_IDX)
-		: SHADOW_MAP_STR(MAP_SYNPROXY_ACK_6_BASENAME, MAP_PRIMARY_IDX), ack, true);
+		: SHADOW_MAP_STR(MAP_SYNPROXY_ACK_6_BASENAME, MAP_PRIMARY_IDX),
+		ack, true);
 	auto &meta = (*cfg_map_)[0].synproxy.slots[slot];
 	meta.active_flags = synproxy_scope_flags(active);
 	meta.ack_flags = synproxy_scope_flags(ack);
-	__atomic_store_n(&meta.retired_until_ns, retired_until_ns, __ATOMIC_RELEASE);
+	__atomic_store_n(&meta.retired_until_ns, retired_until_ns,
+			 __ATOMIC_RELEASE);
 }
 
 void
@@ -758,8 +788,10 @@ BpfMapsManager::finish_synproxy(uint64_t generation, uint64_t retired_until_ns)
 {
 	verify(generation == synproxy_generation(),
 	       "Cannot finish an unpublished SYN-proxy generation");
+
 	auto &meta = (*cfg_map_)[0].synproxy.slots[generation & 1];
-	__atomic_store_n(&meta.retired_until_ns, retired_until_ns, __ATOMIC_RELEASE);
+	__atomic_store_n(&meta.retired_until_ns, retired_until_ns,
+			 __ATOMIC_RELEASE);
 }
 
 void
@@ -777,10 +809,8 @@ BpfMapsManager::get_config()
 }
 
 void
-BpfMapsManager::upload_config_changes(
-	XfwFilterCfg &cfg,
-	std::optional<std::reference_wrapper<IndexPoolTransaction>> tx
-)
+BpfMapsManager::upload_config_changes(XfwFilterCfg &cfg,
+		std::optional<std::reference_wrapper<IndexPoolTransaction>> tx)
 {
 	/* Never overwrite the separately published SYN-proxy generation/slots. */
 	std::memcpy(&(*cfg_map_)[0], &cfg, offsetof(XfwFilterCfg, synproxy));
@@ -804,15 +834,16 @@ BpfMapsManager::set_ratelimits(const XfwConfig::Ratelimits &ratelimits)
 	auto cfg = get_config();
 	const auto& src = ratelimits.get_all();
 	for (size_t i = 0; i < src.size(); ++i) {
-		if (src[i].state_ == XfwConfig::Ratelimit::State::Active) {
-			if (src[i].pps_ > rl_max_rate_)
-				throw Except("Too big rl pps value {}", src[i].pps_);
-			if (src[i].bps_ > rl_max_rate_)
-				throw Except("Too big rl bps value {}", src[i].bps_);
+		if (src[i].state_ != XfwConfig::Ratelimit::State::Active)
+			continue;
 
-			cfg.named_rates[i].packets = scale_rl_to_window(src[i].pps_);
-			cfg.named_rates[i].bytes   = scale_rl_to_window(src[i].bps_);
-		}
+		if (src[i].pps_ > rl_max_rate_)
+			throw Except("Too big rl pps value {}", src[i].pps_);
+		if (src[i].bps_ > rl_max_rate_)
+			throw Except("Too big rl bps value {}", src[i].bps_);
+
+		cfg.named_rates[i].packets = scale_rl_to_window(src[i].pps_);
+		cfg.named_rates[i].bytes   = scale_rl_to_window(src[i].bps_);
 	}
 	upload_config_changes(cfg, no_ratelimit_buckets);
 }

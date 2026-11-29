@@ -100,6 +100,9 @@ typedef struct XfwRlWindow {
  *
  * @amap_*	- active map id, MAP_PRIMARY_IDX or MAP_SECONDARY_IDX
  * @named_rates	- named rate limits configuration
+ *
+ * @synproxy	- SYN proxy configuration, directly written by user-space.
+ *		  Keep the field last.
  */
 typedef struct XfwFilterCfg {
 	XfwRulesCfg		rules;
@@ -113,6 +116,5 @@ typedef struct XfwFilterCfg {
 	XfwRlWindow		rl_window;
 	XfwPacketRate		named_rates[XFW_MAX_NAMED_RATELIMITS];
 
-	/* Keep last: ordinary configuration writes exclude publication state. */
 	XfwSynproxyCfg		synproxy;
 } XfwFilterCfg;
