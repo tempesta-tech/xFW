@@ -16,14 +16,18 @@ SUBDIRS := $(LIBTUS_DIR) $(LOGGER_DIR) $(PLUGIN_DIR)
 
 .PHONY: $(SUBDIRS)
 
+# Do not start the ClickHouse plugin if the logger build fails.
+.NOTPARALLEL:
+
 build: $(SUBDIRS)
 
+# These subprojects define their own compiler flags.
 $(LIBTUS_DIR):
-	@$(MAKE) -C $(LIBTUS_DIR) all
+	@$(MAKE) -C $(LIBTUS_DIR) all CXX="$(CXX) -Werror"
 	@cp $(LIBTUS_DIR)/*.so $(BUILD_LIBDIR)
 
 $(LOGGER_DIR): $(LIBTUS_DIR)
-	@$(MAKE) -C $(LOGGER_DIR) $(LOGGER_TARGET)
+	@$(MAKE) -C $(LOGGER_DIR) $(LOGGER_TARGET) CXX="$(CXX) -Werror"
 	@cp $(LOGGER_DIR)/$(LOGGER_TARGET) $(BUILD_SBINDIR)
 
 $(PLUGIN_DIR): $(LIBTUS_DIR)
@@ -32,7 +36,7 @@ $(PLUGIN_DIR): $(LIBTUS_DIR)
 clean: FORCE
 	@for dir in $(SUBDIRS); do \
 		echo "Cleaning $$dir..."; \
-		$(MAKE) -C $$dir clean; \
+		$(MAKE) -C $$dir clean || exit $$?; \
 	done
 
 FORCE:
