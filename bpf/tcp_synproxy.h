@@ -256,15 +256,32 @@ tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 	VERIFY_TRUE_OR_RETURN(tcp_len >= sizeof(*th) && tcp_len <= TCP_MAXLEN,
 			      -EINVAL);
 	VERIFY_TRUE_OR_RETURN((void *)th + tcp_len <= ctx->hdr_cur.end, -EINVAL);
-	XfwTCPOptCtx c = {
-		.th		= {0},
-		.buf		= {0},
-		.opts		= opts,
-		.opt_len	= tcp_len - sizeof(*th),
-		.off		= 0,
-		.err		= -E2BIG,
+	struct {
+		/* Align opt without a gap between the TCP header and options. */
+		uint32_t	pad;
+		struct tcphdr	th;
+		XfwTCPOptCtx	opt;
+	} c = {
+		.th = {0},
+		.opt = {
+			.buf		= {0},
+			.opts		= opts,
+			.opt_len	= tcp_len - sizeof(*th),
+			.off		= 0,
+			.err		= -E2BIG,
+		},
 	};
-	/* Copy once for checksum validation, option parsing and cookie generation. */
+	STATIC_ASSERT(offsetof(typeof(c), opt.buf)
+		      == offsetof(typeof(c), th) + sizeof(c.th),
+		      "TCP option buffer must immediately follow its header");
+	/*
+	 * Copy once for checksum validation, option parsing and cookie generation
+	 * for simpler implementation.
+	 *
+	 * The Linux usptream implementation extends the paccket to accomodate a
+	 * maximum TCP header, reloads and revalidates packet pointers, and
+	 * later trims the reply.
+	 */
 	VERIFY_TRUE_OR_RETURN(!bpf_xdp_load_bytes(ctx->ctx, ctx->l4_off, &c.th,
 					       tcp_len), -EINVAL);
 	csum = bpf_csum_diff(0, 0, (void *)&c.th, tcp_len, 0);
@@ -283,14 +300,14 @@ tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 				      -EINVAL);
 		csum = bpf_csum_diff(0, 0, (void *)iph, ip_len, 0);
 		VERIFY_TRUE_OR_RETURN(csum >= 0 && csum_fold(csum) == 0, -EINVAL);
-		VERIFY_TRUE_OR_RETURN(!tcp_parse_opts_buffer(&c), -EINVAL);
+		VERIFY_TRUE_OR_RETURN(!tcp_parse_opts_buffer(&c.opt), -EINVAL);
 		return bpf_tcp_raw_gen_syncookie_ipv4(iph, &c.th, tcp_len);
 	}
 
 	struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
 	VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end, -EINVAL);
 	VERIFY_TRUE_OR_RETURN(tcp_ipv6_csum(iph, tcp_len, csum) == 0, -EINVAL);
-	VERIFY_TRUE_OR_RETURN(!tcp_parse_opts_buffer(&c), -EINVAL);
+	VERIFY_TRUE_OR_RETURN(!tcp_parse_opts_buffer(&c.opt), -EINVAL);
 	return bpf_tcp_raw_gen_syncookie_ipv6(iph, &c.th, tcp_len);
 }
 

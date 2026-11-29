@@ -6,13 +6,13 @@
  */
 #pragma once
 #include <boost/core/noncopyable.hpp>
-#include <optional>
 #include <mutex>
+#include <optional>
 
 #include "configuration.hh"
-#include "maps_manager.hh"
 #include "geoip.hh"
-#include "synproxy.hh"
+#include "maps_manager.hh"
+#include "tcp_synproxy.hh"
 
 class Xfw : private boost::noncopyable
 {

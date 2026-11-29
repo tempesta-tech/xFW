@@ -31,7 +31,7 @@
 #include "../../lib/log.hh"
 #include "../xfw_update_error.hh"
 #include "maps_manager.hh"
-#include "synproxy.hh"
+#include "tcp_synproxy.hh"
 
 extern char **environ;
 

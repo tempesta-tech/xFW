@@ -144,17 +144,12 @@ typedef struct {
 #define TCP_OPTS_BUF_SZ		48
 
 typedef struct {
-	/* SYN proxy shares this contiguous copy with the checksum/cookie helpers. */
-	struct tcphdr		th;
 	uint8_t			buf[TCP_OPTS_BUF_SZ];
 	XfwTCPOpts		*opts;
 	const uint64_t		opt_len;
 	uint64_t		off;
 	int			err;
 } XfwTCPOptCtx;
-
-STATIC_ASSERT(offsetof(XfwTCPOptCtx, buf) == sizeof(struct tcphdr),
-	      "TCP option buffer must immediately follow its header");
 
 /**
  * Parse a single TCP option from the stack buffer @c->buf.
