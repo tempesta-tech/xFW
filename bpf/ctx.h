@@ -140,7 +140,10 @@ typedef struct XfwGlobalCtx {
 #define XFW_PKT_PTR(ctx, off, type) \
 	((type *)((void *)(long)XFW_CTX_MD((ctx)->ctx)->data + (off)))
 
-/* Read-only for eBPF. */
+/**
+ * Read-only for eBPF.
+ * Directly mmaped to user-space for direct updates of @synproxy configuration.
+ */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__type(key, uint32_t);
