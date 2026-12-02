@@ -369,9 +369,12 @@ curl http://127.0.0.1:9090/metrics
 sudo /opt/tempesta/bin/xfwctl --stop
 ```
 
-`xfwctl --stop` unloads all programs managed by `xdp-loader` and removes the
-`clsact` qdisc from each configured interface. Check for coexisting XDP or TC
-applications before using it on a shared interface.
+`xfwctl --stop` stops the manager and incident logger, unpins xFW's TCX egress
+links, and unpins its BPF programs and maps. It also attempts to detach native,
+generic, and offloaded XDP programs from every configured interface without
+checking program ownership. The same XDP cleanup is used by `--unload-bpf`,
+`--reload-bpf`, and `--restart`. Check for other XDP applications before using
+these commands on a shared interface.
 
 See [Observability](https://tempesta-tech.com/tempesta-escudo/knowledge-base/Observability/)
 to enable ClickHouse event logging and interpret counters and drop reasons.
