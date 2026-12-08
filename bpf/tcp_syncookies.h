@@ -94,202 +94,6 @@ tcp_syncookies_passive_mode(const XfwGlobalCtx *ctx, XfwTcpSynCookieTs *ts)
 }
 
 /**
- * Generate a timestamp-based SYN cookie for a TCP SYN packet.
- * The cookie encodes window scale, SACK, and ECN flags from client options.
- * Returns true if cookie was successfully generated.
- *
- * See cookie_init_timestamp() in linux/net/ipv4/syncookies.c :
- *
- * MSB                               LSB
- * | 31 ...   6 |  5  |  4   | 3 2 1 0 |
- * |  Timestamp | ECN | SACK | WScale  |
- */
-static __always_inline __be32
-tcp_syncookies_make_cookie_ts(struct tcphdr *th, XfwTCPOpts *opts)
-{
-#define TS_OPT_SACK_SHIFT	4
-#define TS_OPT_ECN_SHIFT	5
-#define TSBITS			6
-
-	uint32_t co = opts->wscale
-		      ? opts->wscale & TCPOPT_WSCALE_MASK
-		      : TCPOPT_WSCALE_MASK;
-
-	co |= (!!opts->sack_perm) << 4;
-
-	co |= (!!th->ece) << TS_OPT_ECN_SHIFT;
-
-	uint32_t ts_now = tcp_clock_ms();
-	uint32_t ts = ((ts_now >> TSBITS) << TSBITS) | co;
-	if (ts > ts_now)
-		ts -= (1UL << TSBITS);
-
-	return bpf_htonl(ts);
-#undef TS_OPT_ECN_SHIFT
-#undef TS_OPT_SACK_SHIFT
-}
-
-/**
- * Build TCP options for SYN-ACK packet.
- *
- * We MAY send only (in prioirity order): MSS, Window Scale, SACK Permitted and
- * Timestamp options. We write the options only if sender did send us any TCP
- * options, i.e. we have enough space in the packet. Option-less TCP
- * communications are allowed, but not normal - do not spend cycles in
- * bpf_xdp_adjust_tail() for suspicious TCP SYNs.
- *
- * @return the total length in double words of written options.
- */
-static __always_inline int
-tcp_syncookies_write_opts(XfwGlobalCtx *ctx, struct tcphdr *th,
-			  uint16_t mss, XfwTCPOpts *opts)
-{
-#define OPTS_DWORD(a, b, c, d)						\
-	bpf_htonl(((uint32_t)(a) << 24)	| ((uint32_t)(b) << 16)		\
-		  | ((uint32_t)(c) << 8) | (uint32_t)(d))
-
-	__be32 *o = (__be32 *)(th + 1);
-	const __be32 *const d_end = XFW_CTX_DATA_END(ctx->ctx);
-
-	if (o + 1 > d_end)
-		return 0;
-	/*
-	 * MSS (the most important): kind, len=4, 2 bytes val.
-	 * Don't use OPTS_DWORD to write 2-byte value as is.
-	 */
-	*o = bpf_htonl(((uint32_t)TCPOPT_MSS << 24)
-		       | ((uint32_t)TCPOPT_MSS_SZ << 16) | (uint32_t)mss);
-
-	if (++o + 1 > d_end)
-		return 1;
-	/* Window Scale: NOP, kind, len=3, 1 byte val. */
-	*o = OPTS_DWORD(TCPOPT_NOP, TCPOPT_WSCALE, TCPOPT_WSCALE_SZ,
-			XFW_DEFAULT_WSCALE);
-
-	if (++o + 1 > d_end)
-		return 2;
-	if (!opts->ts || o + 3 > d_end) {
-		/*
-		 * Write only SACK Permitted if we shouldn't or can't send TS:
-		 *   kind, len=2, NOP, EOL.
-		 */
-		if (opts->sack_perm) {
-			*o = OPTS_DWORD(TCPOPT_SACK_PERM, TCPOPT_SACK_PERM_SZ,
-					TCPOPT_NOP, TCPOPT_EOL);
-			return 3;
-		}
-		return 2;
-	}
-
-	/*
-	 * Do not write the option if client sent us zero timestamp.
-	 *
-	 * Pack SACK Petmitted OR NOP with Timestamp:
-	 *   <kind, len=2 | NOP>, kind, len=10
-	 *   timestamp
-	 *   TS Echo Reply
-	 */
-	if (opts->sack_perm) {
-		*o = OPTS_DWORD(TCPOPT_SACK_PERM, TCPOPT_SACK_PERM_SZ,
-				TCPOPT_TIMESTAMP, TCPOPT_TIMESTAMP_SZ);
-	} else {
-		*o = OPTS_DWORD(TCPOPT_NOP, TCPOPT_NOP,
-				TCPOPT_TIMESTAMP, TCPOPT_TIMESTAMP_SZ);
-	}
-	++o;
-
-	*o++ = tcp_syncookies_make_cookie_ts(th, opts);
-	*o = opts->ts;
-
-	return 5;
-#undef OPTS_DWORD
-}
-
-/**
- * Construct a SYN-ACK packet using SYN cookie.
- *
- * - Generates timestamp cookie if options provided
- * - Builds TCP options
- * - Adjusts TCP header doff, window, and checksum
- * - Swaps IP/ethernet addresses
- * - Adjusts tail for added options
- */
-static __always_inline int
-tcp_syncookies_make_synack(XfwGlobalCtx *ctx, struct tcphdr *th,
-			   uint32_t cookie, uint16_t mss, XfwTCPOpts *opts)
-{
-	/* Minimal TCP header size = 5 in 4-byte double words. */
-	uint8_t new_doff = 5 + tcp_syncookies_write_opts(ctx, th, mss, opts);
-	int16_t d_len = (new_doff - th->doff) * 4;
-	uint16_t tcplen = new_doff * 4;
-
-	const void *const d_end = ctx->hdr_cur.end;
-	VERIFY_TRUE_OR_RETURN((void *)th + tcplen <= d_end, -EFBIG);
-
-	th->doff = new_doff;
-	th->window = XFW_DEFAULT_WINDOW;
-	th->check = 0;
-	tcp_flag_word(th) |= TCP_FLAG_ACK;
-	th->ack_seq = bpf_htonl(bpf_ntohl(th->seq) + 1);
-	th->seq = bpf_htonl(cookie);
-
-	/*
-	 * TODO #224,#544: review the checksum computation -
-	 * this diff from zero looks strange.
-	 * Update xfw/t/unit/{csum,main}.cc
-	 *
-	 * See linux/tools/testing/selftests/bpf/progs/xdp_synproxy_kern.c
-	 */
-	int64_t csum = bpf_csum_diff(0, 0, (void *)th, tcplen, 0);
-	VERIFY_TRUE_OR_RETURN(csum >= 0, csum);
-
-	/*
-	 * Swapping fields of size >= 16 bits doesn't affect the checksum,
-	 * because the checksum is calculated over 16-bit words.
-	 */
-	SWAP(th->source, th->dest);
-
-	struct ethhdr *eth = XFW_PKT_PTR(ctx, 0, struct ethhdr);
-	VERIFY_TRUE_OR_RETURN((void *)(eth + 1) <= d_end, -EFBIG);
-
-	struct ethhdr tmp_eth = *eth;
-	memcpy(eth->h_dest, tmp_eth.h_source, sizeof(tmp_eth.h_source));
-	memcpy(eth->h_source, tmp_eth.h_dest, sizeof(tmp_eth.h_dest));
-
-	if (ctx->ipver == bpf_ntohs(ETH_P_IP)) {
-		struct iphdr *iph4 =
-			XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph4 + 1) <= ctx->hdr_cur.end,
-				      -EINVAL);
-		uint64_t ip_csum = csum_unfold(iph4->check);
-		uint16_t ip_len = bpf_ntohs(iph4->tot_len) + d_len;
-		ipv4_set_ttl_csum(iph4, &ip_csum);
-		ipv4_set_tot_len_csum(iph4, ip_len, &ip_csum);
-		iph4->check = csum_fold(ip_csum);
-
-		SWAP(iph4->saddr, iph4->daddr);
-		/* TODO #224: don't clear IP options for now - is this OK? */
-
-		tcp_ipv4_csum_update(iph4, th, csum);
-	}
-	else if (ctx->ipver == bpf_ntohs(ETH_P_IPV6)) {
-		struct ipv6hdr *iph6 =
-			XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph6 + 1) <= ctx->hdr_cur.end,
-				      -EINVAL);
-		iph6->hop_limit = XFW_DEFAULT_TTL;
-		uint16_t payload_len = bpf_ntohs(iph6->payload_len);
-		iph6->payload_len = bpf_htons(payload_len + d_len);
-
-		SWAP(iph6->saddr, iph6->daddr);
-
-		tcp_ipv6_csum_update(iph6, th, csum);
-	}
-
-	return 0;
-}
-
-/**
  * Lookup a listening TCP socket using the parsed packet headers.
  *
  * This function constructs a `bpf_sock_tuple` from the IP/TCP headers in `ctx`
@@ -345,6 +149,23 @@ tcp_sk_listen_lookup(const XfwGlobalCtx *ctx, struct tcphdr *th)
 static __always_inline int
 tcp_syncookies_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 {
+	const bool is_ip4 = ctx->ipver == bpf_htons(ETH_P_IP);
+	const uint32_t iph_len = is_ip4 ? sizeof(struct iphdr)
+				      : sizeof(struct ipv6hdr);
+	/*
+	 * IPv4 options and IPv6 extension headers are not cleared on this path.
+	 * Leave these SYNs intact for Linux's IP and TCP processing: source routes
+	 * may require a return route (RFC 9293 3.9.2.1), IPv6 options can require
+	 * discarding a packet (RFC 8200 4.2), and AH needs authentication.
+	 * Stripping them in XDP would bypass those semantics. Linux applies its
+	 * own SYN-cookie policy; our shared builder handles plain host headers.
+	 * This leaves ACK filtering unchanged: during xFW flood mode, a stateful
+	 * Linux handshake without a TCP auth trusted entry can still have its
+	 * final ACK rejected as a non-cookie.
+	 */
+	if (ctx->l4_off != ctx->ip_off + iph_len)
+		return XFW_CTX_CONTINUE;
+
 	XfwTcpSynCookieTs *ts = __tcp_get_tcp_syncookie_ts();
 	XFW_ASSERT(ts);
 
@@ -352,11 +173,9 @@ tcp_syncookies_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 	    && !tcp_syncookies_passive_mode(ctx, ts))
 		return XFW_CTX_CONTINUE;
 
-	const bool is_ip4 = ctx->ipver == bpf_htons(ETH_P_IP);
 	void *iph = is_ip4 ?
 		(void *)XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr) :
 		(void *)XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
-	uint32_t iph_len = is_ip4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr);
 	XFW_ASSERT(iph && iph + iph_len <= ctx->hdr_cur.end);
 
 	/*
@@ -401,8 +220,14 @@ tcp_syncookies_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNCOOKIE_FAILED, "bad MSS");
 	}
 
+	int r = tcp_segment_len(ctx, th);
+	if (unlikely(r < 0)) {
+		count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
+		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNCOOKIE_FAILED,
+					 "bad IP/TCP length in SYN");
+	}
 	XfwTCPOpts opts = { 0 };
-	long r = tcp_parse_opts(ctx, th, &opts);
+	r = tcp_parse_opts(ctx, th, &opts);
 	if (unlikely(r)) {
 		XFW_CTX_DBG("Cannot parse TCP options, %d", r);
 		count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
@@ -410,8 +235,9 @@ tcp_syncookies_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 					 "bad TCP options in SYN");
 	}
 
-	r = tcp_syncookies_make_synack(ctx, th, (uint32_t)seq_mss,
-				       (uint16_t)(seq_mss >> 32), &opts);
+	r = tcp_cookie_make_synack(ctx, th, (uint32_t)seq_mss,
+				   (uint16_t)(seq_mss >> 32), XFW_DEFAULT_WINDOW,
+				   &opts);
 	if (unlikely(r)) {
 		count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
 		return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
