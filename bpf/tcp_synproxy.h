@@ -221,32 +221,6 @@ tcp_synproxy_conn_lookup(const XfwGlobalCtx *ctx, const struct tcphdr *th)
 	return XFW_SYNPROXY_CONN_CONFIRMED;
 }
 
-/* Validate declared IP lengths, independently of Ethernet padding. */
-static __always_inline int
-tcp_synproxy_segment_len(const XfwGlobalCtx *ctx, const struct tcphdr *th)
-{
-	uint32_t ip_len, ip_hdr_len;
-
-	VERIFY_TRUE_OR_RETURN(ctx->l4_off >= ctx->ip_off, -EINVAL);
-	ip_hdr_len = ctx->l4_off - ctx->ip_off;
-	if (ctx->ipver == bpf_htons(ETH_P_IP)) {
-		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      -EINVAL);
-		ip_len = bpf_ntohs(iph->tot_len);
-	} else {
-		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      -EINVAL);
-		ip_len = sizeof(*iph) + bpf_ntohs(iph->payload_len);
-	}
-	VERIFY_TRUE_OR_RETURN(ip_len >= ip_hdr_len + sizeof(*th), -EINVAL);
-	VERIFY_TRUE_OR_RETURN(ctx->ip_off + ip_len <= ctx->pkt_sz, -EINVAL);
-	uint32_t len = ip_len - ip_hdr_len;
-	VERIFY_TRUE_OR_RETURN(th->doff >= 5 && th->doff * 4 <= len, -EINVAL);
-	return len;
-}
-
 static __always_inline int64_t
 tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 {
@@ -311,122 +285,6 @@ tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 	return bpf_tcp_raw_gen_syncookie_ipv6(iph, &c.th, tcp_len);
 }
 
-static __always_inline uint8_t
-tcp_synproxy_write_opts(struct tcphdr *th, const void *data_end,
-			uint16_t mss, const XfwTCPOpts *opts, bool ecn)
-{
-	__be32 *o = (__be32 *)(th + 1);
-
-	if ((void *)(o + 1) > data_end)
-		return 0;
-	*o++ = bpf_htonl((TCPOPT_MSS << 24) | (TCPOPT_MSS_SZ << 16) | mss);
-	if (!opts->ts_present)
-		return 1;
-	if ((void *)(o + 3) > data_end)
-		return 0;
-	if (opts->sack_perm)
-		*o++ = bpf_htonl((TCPOPT_SACK_PERM << 24)
-				 | (TCPOPT_SACK_PERM_SZ << 16)
-				 | (TCPOPT_TIMESTAMP << 8) | TCPOPT_TIMESTAMP_SZ);
-	else
-		*o++ = bpf_htonl((TCPOPT_NOP << 24) | (TCPOPT_NOP << 16)
-				 | (TCPOPT_TIMESTAMP << 8) | TCPOPT_TIMESTAMP_SZ);
-	uint32_t ts = tcp_clock_ms() & ~0x3fU;
-	ts |= opts->wscale_present ? opts->wscale : TCPOPT_WSCALE_MASK;
-	ts |= opts->sack_perm ? 1 << 4 : 0;
-	ts |= ecn ? 1 << 5 : 0;
-	*o++ = bpf_htonl(ts);
-	*o++ = opts->ts;
-	if (!opts->wscale_present)
-		return 4;
-	if ((void *)(o + 1) > data_end)
-		return 0;
-	*o = bpf_htonl((TCPOPT_NOP << 24) | (TCPOPT_WSCALE << 16)
-			| (TCPOPT_WSCALE_SZ << 8) | XFW_DEFAULT_WSCALE);
-	return 5;
-}
-
-static __always_inline int
-tcp_synproxy_make_synack(XfwGlobalCtx *ctx, struct tcphdr *th, uint32_t cookie,
-			 const XfwTCPOpts *opts)
-{
-	const bool ipv4 = ctx->ipver == bpf_htons(ETH_P_IP);
-	const bool ecn = opts->ts_present && th->ece && th->cwr;
-	const uint32_t opt_words = !opts->ts_present ? 1
-		: opts->wscale_present ? 5 : 4;
-	const uint32_t tcp_len = sizeof(*th) + opt_words * 4;
-	struct tcphdr reply = {0};
-
-	tcp_flag_word(&reply) = TCP_FLAG_SYN | TCP_FLAG_ACK;
-	if (ecn)
-		tcp_flag_word(&reply) |= TCP_FLAG_ECE;
-	reply.doff = tcp_len / 4;
-	reply.source = th->dest;
-	reply.dest = th->source;
-	reply.seq = bpf_htonl(cookie);
-	reply.ack_seq = bpf_htonl(bpf_ntohl(th->seq) + 1);
-	/* The backend handshake must complete before the window opens. */
-	reply.window = 0;
-
-	/* Keep Ethernet/VLAN framing and normalize the IP header as upstream does. */
-	const uint32_t l4_off = ctx->ip_off
-		+ (ipv4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
-	const uint32_t new_size = l4_off + tcp_len;
-	if (new_size != ctx->pkt_sz
-	    && bpf_xdp_adjust_tail(ctx->ctx, (int)new_size - (int)ctx->pkt_sz))
-		return -EINVAL;
-	/* Packet pointers are invalid after adjusting the tail. */
-	ctx->hdr_cur.end = XFW_CTX_DATA_END(ctx->ctx);
-	ctx->l4_off = l4_off;
-	VERIFY_TRUE_OR_RETURN(ctx->l4_off <= L4_OFF_MAX, -EINVAL);
-	th = XFW_PKT_PTR(ctx, ctx->l4_off, struct tcphdr);
-	VERIFY_TRUE_OR_RETURN((void *)th + tcp_len <= ctx->hdr_cur.end, -EINVAL);
-	*th = reply;
-	uint16_t mss = ipv4 ? XFW_SYNPROXY_MSS4 : XFW_SYNPROXY_MSS6;
-	VERIFY_TRUE_OR_RETURN(tcp_synproxy_write_opts(th, ctx->hdr_cur.end, mss,
-						     opts, ecn) == opt_words,
-			      -EINVAL);
-
-	struct ethhdr *eth = XFW_PKT_PTR(ctx, 0, struct ethhdr);
-	VERIFY_TRUE_OR_RETURN((void *)(eth + 1) <= ctx->hdr_cur.end, -EINVAL);
-	uint8_t mac[sizeof(eth->h_source)];
-	memcpy(mac, eth->h_source, sizeof(mac));
-	memcpy(eth->h_source, eth->h_dest, sizeof(mac));
-	memcpy(eth->h_dest, mac, sizeof(mac));
-
-	int64_t csum = bpf_csum_diff(0, 0, (void *)th, tcp_len, 0);
-	VERIFY_TRUE_OR_RETURN(csum >= 0, csum);
-	if (ipv4) {
-		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      -EINVAL);
-		SWAP(iph->saddr, iph->daddr);
-		iph->ihl = sizeof(*iph) / 4;
-		iph->tos = 0;
-		iph->id = 0;
-		iph->frag_off = bpf_htons(0x4000); /* Don't fragment our SYN-ACK. */
-		iph->ttl = XFW_DEFAULT_TTL;
-		iph->tot_len = bpf_htons(new_size - ctx->ip_off);
-		iph->check = 0;
-		th->check = tcp_ipv4_csum(iph, tcp_len, csum);
-		csum = bpf_csum_diff(0, 0, (void *)iph, sizeof(*iph), 0);
-		VERIFY_TRUE_OR_RETURN(csum >= 0, csum);
-		iph->check = csum_fold(csum);
-	} else {
-		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      -EINVAL);
-		SWAP(iph->saddr, iph->daddr);
-		*(__be32 *)iph = bpf_htonl(0x60000000);
-		iph->nexthdr = XFW_L4_PROTO_TCP;
-		iph->hop_limit = XFW_DEFAULT_TTL;
-		iph->payload_len = bpf_htons(new_size - ctx->ip_off - sizeof(*iph));
-		th->check = tcp_ipv6_csum(iph, tcp_len, csum);
-	}
-	ctx->pkt_sz = new_size;
-	return 0;
-}
-
 static __always_inline int
 tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 {
@@ -441,13 +299,16 @@ tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 	return bpf_tcp_raw_check_syncookie_ipv6(iph, th);
 }
 
-/* This map is bookkeeping for ordinary TCP auth after removing proxy policy. */
+/*
+ * This map is bookkeeping for ordinary TCP auth after removing proxy policy.
+ */
 static __always_inline void
 tcp_synproxy_auth_close(const XfwGlobalCtx *ctx, const struct tcphdr *th,
 			const XfwSockAddr *addr)
 {
-	if (th->rst)
+	if (th->rst) {
 		tcp_auth_conn_delete(addr);
+	}
 	else if (th->fin) {
 		XfwTcpConnState *conn = tcp_auth_conn_lookup(addr);
 		if (conn)
@@ -461,6 +322,7 @@ tcp_synproxy_filter(XfwGlobalCtx *ctx, struct tcphdr *th,
 {
 	if (!th->source || !th->dest)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+
 	int r = tcp_synproxy_conn_lookup(ctx, th);
 	if (r == XFW_SYNPROXY_CONN_CONFIRMED) {
 		tcp_synproxy_auth_close(ctx, th, addr);
@@ -471,7 +333,7 @@ tcp_synproxy_filter(XfwGlobalCtx *ctx, struct tcphdr *th,
 
 	if (th->fin || th->rst || (th->syn ^ th->ack) != 1)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
-	int len = tcp_synproxy_segment_len(ctx, th);
+	int len = tcp_segment_len(ctx, th);
 	if (len < 0)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
 	if (!th->syn) {
@@ -487,8 +349,16 @@ tcp_synproxy_filter(XfwGlobalCtx *ctx, struct tcphdr *th,
 
 	XfwTCPOpts opts = {0};
 	int64_t cookie = tcp_synproxy_gen_cookie(ctx, th, &opts);
-	if (cookie < 0 || tcp_synproxy_make_synack(ctx, th, (uint32_t)cookie, &opts))
+	if (cookie < 0)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+
+	const uint16_t mss = ctx->ipver == bpf_htons(ETH_P_IP)
+			     ? XFW_SYNPROXY_MSS4
+			     : XFW_SYNPROXY_MSS6;
+	/* Keep the receive window closed until the backend handshake completes. */
+	if (tcp_cookie_make_synack(ctx, th, (uint32_t)cookie, mss, 0, &opts))
+		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+
 	return MAKE_XDP_TX(ctx, XFW_SYNPROXY_GENERATED);
 }
 

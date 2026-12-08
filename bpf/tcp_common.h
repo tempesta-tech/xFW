@@ -1,5 +1,27 @@
 /**
- *	Tempesta xFW shared TCP cookie packet helpers
+ *	Tempesta xFW TCP code common for SYN proxy and SYN cookies
+ *
+ * The fixed advertisements match current host cookies: IPv4 MSS 536,
+ * IPv6 MSS 1220, window scale 7 and TTL/hop limit 64.
+ * FOR SYN PROXY PROTECTED BACKENDS MUST BE COMPATIBLE WITH WINDOW SCALE 7.
+ *
+ * Host cookies and SYN proxy write SYN-ACK options only into the received
+ * packet's available space; neither grows a SYN to add options.
+ *
+ * WSCALE and SACK are advertised only if offered. They and ECN require a
+ * timestamp cookie that fits; WSCALE also needs room for its own option.
+ * Otherwise those features are declined. MSS is sent when space permits.
+ *
+ * SYN data is rejected by the proxy.
+ *
+ * Both modes build the SYN-ACK in the received Ethernet frame. XDP_TX sends
+ * the full frame. Any unused bytes from the SYN follow the reply IP datagram
+ * as an Ethernet trailer and are outside the TCP checksum.
+ *
+ * TCP reply construction and option packing adapted from Linux
+ * tools/testing/selftests/bpf/progs/xdp_synproxy_kern.c, licensed under
+ * LGPL-2.1 OR BSD-2-Clause:
+ * Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * SPDX-FileCopyrightText: © 2026 Tempesta Technologies, Inc.
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -30,34 +52,6 @@ csum_fold(uint64_t csum64)
 			csum64 = (csum64 & 0xffff) + (csum64 >> 16);
 
 	return (__sum16)~csum64;
-}
-
-static __always_inline uint64_t
-csum_unfold(__sum16 csum)
-{
-	return ~csum & 0xffff;
-}
-
-static __always_inline void
-ipv4_set_ttl_csum(struct iphdr *iph4, uint64_t *csum64)
-{
-	__be16 old_w = bpf_htons(((uint16_t)iph4->ttl << 8) |
-				 XFW_L4_PROTO_TCP);
-	__be16 new_w = bpf_htons(((uint16_t)XFW_DEFAULT_TTL << 8) |
-				 XFW_L4_PROTO_TCP);
-
-	*csum64 += ~(__be32)old_w;
-	*csum64 += new_w;
-
-	iph4->ttl = XFW_DEFAULT_TTL;
-}
-
-static __always_inline void
-ipv4_set_tot_len_csum(struct iphdr *iph4, uint16_t len, uint64_t *csum64)
-{
-	*csum64 += ~(__be32)iph4->tot_len;
-	iph4->tot_len = bpf_htons(len);
-	*csum64 += iph4->tot_len;
 }
 
 static __always_inline __sum16
@@ -99,24 +93,16 @@ tcp_ipv6_csum(const struct ipv6hdr *iph6, uint16_t tcp_len, uint64_t csum)
 	return csum_fold(csum & 0xffffffffUL);
 }
 
-static __always_inline void
-tcp_ipv4_csum_update(struct iphdr *iph4, struct tcphdr *th, uint64_t csum)
-{
-	th->check = tcp_ipv4_csum(iph4, th->doff * 4, csum);
-}
-
-static __always_inline void
-tcp_ipv6_csum_update(struct ipv6hdr *iph6, struct tcphdr *th, uint64_t csum)
-{
-	th->check = tcp_ipv6_csum(iph6, th->doff * 4, csum);
-}
-
 static __always_inline uint32_t
 tcp_clock_ms(void)
 {
 	return bpf_ktime_get_ns() / (NSEC_PER_SEC / TCP_TS_HZ);
 }
 
+/*
+ * Zero timestamp and window scale are valid values, so use @wscale_present
+ * and @ts_present bits to distingish zero and absent options.
+ */
 typedef struct {
 	__be32			ts;
 	uint8_t			wscale;
@@ -125,6 +111,209 @@ typedef struct {
 				ts_present : 1,
 				__reserved : 5;
 } XfwTCPOpts;
+
+/**
+ * Build cookie SYN-ACK options using only the received packet's space.
+ *
+ * Preserve the MSS, Window Scale, SACK Permitted, Timestamp wire order.
+ * An option-less reply is valid when the received frame has no room for MSS.
+ *
+ * Linux recovers WS, SACK and ECN from the echoed timestamp cookie. If TS is
+ * absent or cannot fit, decline those features too. Encode only options that
+ * we actually emit, so lack of space cannot change the final ACK's meaning.
+ *
+ * @return option length in 32-bit words: 0/1 without TS, 4/5 with TS.
+ */
+static __always_inline uint8_t
+tcp_cookie_write_opts(struct tcphdr *th, const void *data_end, uint16_t mss,
+		      const XfwTCPOpts *opts, bool ecn)
+{
+	__be32 *o = (__be32 *)(th + 1);
+
+	if ((void *)(o + 1) > data_end)
+		return 0;
+	/*
+	 * RFC 9293 3.7.1: MSS may be sent in any SYN, independently of peer MSS.
+	 * MSS is the most important, so wrtite it first.
+	 * Format: kind, len=4, 2 bytes val.
+	 * Convert all 4 bytes at once to network byte order.
+	 */
+	*o++ = bpf_htonl((TCPOPT_MSS << 24) | (TCPOPT_MSS_SZ << 16) | mss);
+
+	/* RFC 7323 3.2: TS requires a peer offer; a TSval of zero is valid. */
+	if (!opts->ts_present || (void *)(o + 3) > data_end)
+		return 1;
+
+	/*
+	 * RFC 7323 1.3, 2.2-2.3: send WS only if offered, including WS=0.
+	 * Our receive-window shift is independent of the client's shift.
+	 * Reserve three words for TS before spending another word on WS.
+	 */
+	const bool wscale = opts->wscale_present && (void *)(o + 4) <= data_end;
+	if (wscale)
+		*o++ = bpf_htonl((TCPOPT_NOP << 24) | (TCPOPT_WSCALE << 16)
+				 | (TCPOPT_WSCALE_SZ << 8) | XFW_DEFAULT_WSCALE);
+	/*
+	 * RFC 2018 2, 4: SACK Permitted belongs in SYNs; SACK use requires
+	 * peer permission. Preserve the offer in the timestamp cookie.
+	 * RFC 9293 3.1: NOPs fill the unused SACK slot without ending options.
+	 */
+	if (opts->sack_perm)
+		*o++ = bpf_htonl((TCPOPT_SACK_PERM << 24)
+				 | (TCPOPT_SACK_PERM_SZ << 16)
+				 | (TCPOPT_TIMESTAMP << 8) | TCPOPT_TIMESTAMP_SZ);
+	else
+		*o++ = bpf_htonl((TCPOPT_NOP << 24) | (TCPOPT_NOP << 16)
+				 | (TCPOPT_TIMESTAMP << 8) | TCPOPT_TIMESTAMP_SZ);
+
+	/*
+	 * Linux cookie_init_timestamp()/synproxy_init_timestamp_cookie():
+	 * bits 0..3 hold the peer WS (15 = disabled), bit 4 SACK, bit 5 ECN.
+	 * Keep the host cookie timestamp at or before the current clock.
+	 *
+	 * We can't use XfwGlobalCtx->ts_jiff as SYN cookies handoff operation
+	 * to the Linux TCP and has to provide monotonic time.
+	 */
+	const uint32_t now = tcp_clock_ms();
+	uint32_t ts = (now & ~0x3fU)
+		      | (wscale ? opts->wscale : TCPOPT_WSCALE_MASK)
+		      | (opts->sack_perm ? 1 << 4 : 0) | (ecn ? 1 << 5 : 0);
+	if (ts > now)
+		ts -= 1U << 6;
+	*o++ = bpf_htonl(ts);
+	/* RFC 7323 3.2, 4.3: echo the received SYN's TSval, including zero. */
+	*o = opts->ts;
+	return wscale ? 5 : 4;
+}
+
+/**
+ * Validate declared IP lengths, independently of Ethernet padding.
+ */
+static __always_inline int
+tcp_segment_len(const XfwGlobalCtx *ctx, const struct tcphdr *th)
+{
+	uint32_t ip_len, ip_hdr_len;
+
+	VERIFY_TRUE_OR_RETURN(ctx->l4_off >= ctx->ip_off, -EINVAL);
+	ip_hdr_len = ctx->l4_off - ctx->ip_off;
+	if (ctx->ipver == bpf_htons(ETH_P_IP)) {
+		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
+		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
+				      -EINVAL);
+		ip_len = bpf_ntohs(iph->tot_len);
+	} else {
+		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
+		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
+				      -EINVAL);
+		ip_len = sizeof(*iph) + bpf_ntohs(iph->payload_len);
+	}
+	VERIFY_TRUE_OR_RETURN(ip_len >= ip_hdr_len + sizeof(*th), -EINVAL);
+	VERIFY_TRUE_OR_RETURN(ctx->ip_off + ip_len <= ctx->pkt_sz, -EINVAL);
+	uint32_t len = ip_len - ip_hdr_len;
+	VERIFY_TRUE_OR_RETURN(th->doff >= 5 && th->doff * 4 <= len, -EINVAL);
+
+	return len;
+}
+
+/*
+ * Build a header-only SYN-ACK after the caller validates the SYN and parses
+ * its options. The host supplies its receive window; SYNPROXY supplies zero
+ * until the backend handshake completes.
+ */
+static __always_inline int
+tcp_cookie_make_synack(XfwGlobalCtx *ctx, struct tcphdr *th, uint32_t cookie,
+		       uint16_t mss, __be16 window, const XfwTCPOpts *opts)
+{
+	VERIFY_TRUE_OR_RETURN((void *)(th + 1) <= ctx->hdr_cur.end, -EINVAL);
+	const bool ipv4 = ctx->ipver == bpf_htons(ETH_P_IP);
+	const bool ecn = th->ece && th->cwr;
+
+	/*
+	 * Save the input fields before the relocated reply can overwrite them.
+	 * RFC 9293 3.1: initialize reserved bits and unused flags to zero.
+	 */
+	struct tcphdr reply = {
+		.source	= th->dest,
+		.dest	= th->source,
+		.seq	= bpf_htonl(cookie),
+		.ack_seq = bpf_htonl(bpf_ntohl(th->seq) + 1),
+		.window	= window,
+	};
+	tcp_flag_word(&reply) = TCP_FLAG_SYN | TCP_FLAG_ACK;
+
+	/*
+	 * Like Linux SYNPROXY, emit a fresh base IP header, without IPv4 options
+	 * or IPv6 extension headers. Write TCP immediately after the base header
+	 * and set the IP length below to cover just the SYN-ACK.
+	 * This constructs a reply, not full source-route or IPsec processing.
+	 */
+	const uint32_t l4_off = ctx->ip_off + (ipv4
+					       ? sizeof(struct iphdr)
+					       : sizeof(struct ipv6hdr));
+	ctx->l4_off = l4_off;
+	VERIFY_TRUE_OR_RETURN(ctx->l4_off <= L4_OFF_MAX, -EINVAL);
+	th = XFW_PKT_PTR(ctx, ctx->l4_off, struct tcphdr);
+	VERIFY_TRUE_OR_RETURN((void *)(th + 1) <= ctx->hdr_cur.end, -EINVAL);
+	*th = reply;
+
+	const uint8_t opt_words = tcp_cookie_write_opts(th, ctx->hdr_cur.end,
+							mss, opts, ecn);
+	const uint32_t tcp_len = sizeof(*th) + opt_words * 4;
+	VERIFY_TRUE_OR_RETURN((void *)th + tcp_len <= ctx->hdr_cur.end, -EINVAL);
+	th->doff = tcp_len / 4;
+	/* RFC 3168 6.1.1: ECE only, if the ECE+CWR offer survives in the cookie. */
+	th->ece = ecn && opt_words >= 4;
+
+	struct ethhdr *eth = XFW_PKT_PTR(ctx, 0, struct ethhdr);
+	VERIFY_TRUE_OR_RETURN((void *)(eth + 1) <= ctx->hdr_cur.end, -EINVAL);
+	/* Preserve EtherType and VLAN tags to reply over the same L2 framing. */
+	uint8_t mac[sizeof(eth->h_source)];
+	memcpy(mac, eth->h_source, sizeof(mac));
+	memcpy(eth->h_source, eth->h_dest, sizeof(mac));
+	memcpy(eth->h_dest, mac, sizeof(mac));
+
+	/*
+	 * Empty input and a zero seed make bpf_csum_diff() sum the complete new
+	 * TCP header and options, with th->check still zero from reply. This is
+	 * not an incremental update of the received checksum. Add the IP pseudo-
+	 * header below, then fold and complement (RFC 9293 3.1, RFC 8200 8.1).
+	 */
+	int64_t csum = bpf_csum_diff(0, 0, (void *)th, tcp_len, 0);
+	VERIFY_TRUE_OR_RETURN(csum >= 0, csum);
+	if (ipv4) {
+		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
+		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
+				      -EINVAL);
+		/* Initialize all fields; only endpoint addresses are reused. */
+		SWAP(iph->saddr, iph->daddr);
+		iph->version = 4;
+		iph->ihl = sizeof(*iph) / 4;
+		iph->tos = 0;
+		iph->id = 0;
+		iph->frag_off = bpf_htons(0x4000); /* Don't fragment our SYN-ACK. */
+		iph->ttl = XFW_DEFAULT_TTL;
+		iph->protocol = XFW_L4_PROTO_TCP;
+		iph->tot_len = bpf_htons(sizeof(*iph) + tcp_len);
+		iph->check = 0;
+		th->check = tcp_ipv4_csum(iph, tcp_len, csum);
+		/* Recompute IPv4's header checksum after setting every field. */
+		csum = bpf_csum_diff(0, 0, (void *)iph, sizeof(*iph), 0);
+		VERIFY_TRUE_OR_RETURN(csum >= 0, csum);
+		iph->check = csum_fold(csum);
+	} else {
+		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
+		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
+				      -EINVAL);
+		SWAP(iph->saddr, iph->daddr);
+		/* Version 6, zero traffic class and flow label, as in SYNPROXY. */
+		*(__be32 *)iph = bpf_htonl(0x60000000);
+		iph->nexthdr = XFW_L4_PROTO_TCP;
+		iph->hop_limit = XFW_DEFAULT_TTL;
+		iph->payload_len = bpf_htons(tcp_len);
+		th->check = tcp_ipv6_csum(iph, tcp_len, csum);
+	}
+	return 0;
+}
 
 /*
  * The maximum length of options is 40 bytes (RFC 9293 3.1).
