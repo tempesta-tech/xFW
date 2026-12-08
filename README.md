@@ -251,7 +251,7 @@ The repository also includes a [native-XDP gateway configuration](examples/xfw-n
 [DNS protection rules](examples/xfw-dns-rules.conf), and more context in the
 [step-by-step policy guide](https://tempesta-tech.com/tempesta-escudo/knowledge-base/Quick-start/).
 
-### Gateway SYN proxy (draft)
+### Gateway SYN proxy
 
 The SYN proxy answers SYNs in XDP and hands validated cookie ACKs to Linux
 SYNPROXY. Linux establishes the backend connection and translates TCP sequence
@@ -302,11 +302,6 @@ To enter evaluation mode, disable SYN proxy first. After the 120-second
 retirement grace, push `tcp_synproxy/del;` again to remove the retired nft scope.
 Evaluation is rejected while active, retired or unfinished SYN-proxy updates
 remain, because those rules can still modify or drop traffic.
-
-The fixed advertisements match current host cookies: IPv4 MSS 536, IPv6 MSS
-1220, window scale 7 and TTL/hop limit 64. Protected backends must be compatible
-with window scale 7. Timestamp-capable clients retain WSCALE, SACK and ECN;
-without timestamps, negotiation falls back to MSS only. SYN data is rejected.
 
 Preparation requires `nftables`, conntrack, SYNPROXY, IPv6 and conntrack BTF
 kfunc support, including module BTF when conntrack is modular. It sets
