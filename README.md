@@ -282,6 +282,8 @@ xfw {
         [2001:db8::]/48:443
         198.51.100.10
     }
+
+    tcp_anomaly_filter syn_with_payload;
 }
 ```
 
@@ -297,6 +299,10 @@ Source rules have the same position as for host SYN cookies: explicit source
 ALLOW bypasses the challenge, while blocks and rate limits retain their normal
 behavior. SYN proxy cannot be enabled in host, scrubbing or evaluation mode.
 Existing host `tcp_syncookies` configuration is unchanged.
+
+SYN proxy and SYN cookies aren't compatible with TCP SYN carrying data, so it's
+recommended to add `tcp_anomaly_filter syn_with_payload` rule (as in the example
+above) with synproxy or syncookies.
 
 To enter evaluation mode, disable SYN proxy first. After the 120-second
 retirement grace, push `tcp_synproxy/del;` again to remove the retired nft scope.
@@ -410,6 +416,18 @@ sudo cat /sys/kernel/tracing/trace_pipe  # Press Ctrl-C to stop.
 Run `make help` for all top-level build targets. A custom install prefix is
 supported with `sudo make install PREFIX=/custom/path`; set
 `TEMPESTA_XFW_PATH=/custom/path` when running `xfwctl` from another location.
+
+### Guidelines
+
+In general, we use
+[Tempesta FW Development Guidelines](https://tempesta-tech.com/knowledge-base/Development-guidelines/).
+
+There are also the project specific considerations:
+1. All functions with prefix `_filter()` must return `XFW_*` codes, such as
+   `XFW_CTX_PASS`, `XFW_CTX_DROP`, `XFW_CTX_CONTINUE`.
+2. Prefer `VERIFY_TRUE_OR_RETURN()` statements for eBPF verifier satisfaction and
+   use common `if` statements for normal program logic.
+
 
 ## Contributing and support
 

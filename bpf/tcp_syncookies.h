@@ -43,11 +43,18 @@ struct {
 } MAP_SYNCOOKIES_REF SEC(".maps");
 
 static __always_inline XfwTcpSynCookieTs *
-__tcp_get_tcp_syncookie_ts(void)
+__tcp_get_syncookie_ts(void)
 {
 	const uint32_t zero_idx = 0;
 
 	return bpf_map_lookup_elem(&MAP_SYNCOOKIES_REF, &zero_idx);
+}
+
+static __always_inline bool
+tcp_syncookie_enabled(const XfwGlobalCtx *ctx)
+{
+	return deployment_mode == XFW_MODE_HOST
+	       && ctx->cfg->rules.syncookie.enabled;
 }
 
 /**
@@ -166,7 +173,7 @@ tcp_syncookies_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 	if (ctx->l4_off != ctx->ip_off + iph_len)
 		return XFW_CTX_CONTINUE;
 
-	XfwTcpSynCookieTs *ts = __tcp_get_tcp_syncookie_ts();
+	XfwTcpSynCookieTs *ts = __tcp_get_syncookie_ts();
 	XFW_ASSERT(ts);
 
 	if (!tcp_syncookies_flood_mode(ctx, ts)
@@ -272,46 +279,11 @@ tcp_syncookies_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 	if (!in_listen_state)
 		return XFW_CTX_CONTINUE;
 
-	/*
-	 * Use raw SYN cookie verification API.
-	 *
-	 * bpf_tcp_check_syncookie() return -EINVAL for disables tcp_syncookies
-	 * or bad TCP or IP header lengths, -ENOENT for no recent overflow or
-	 * unexpected TCP flags. This makes hard to process the function return
-	 * code.
-	 *
-	 * There was a patch to fix this, it was rejected, it seems because of
-	 * API backward compatibility. Reference:
-	 * https://groups.google.com/g/clang-built-linux/c/Ehb-mZnip-E/m/nRWGW24PBAAJ
-	 */
-	if (ctx->ipver == bpf_ntohs(ETH_P_IP)) {
-		struct iphdr *iph4 =
-			XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
-		/* This check is just to satisfy the verifier. */
-		XFW_ASSERT((void *)(iph4 + 1) <= ctx->hdr_cur.end);
-		int r = bpf_tcp_raw_check_syncookie_ipv4(iph4, th);
-		if (r < 0) {
-			count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
-			return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
-				"IPv4 ACK with invalid cookie, retcode=%d.", r);
-		}
-	}
-	else if (ctx->ipver == bpf_ntohs(ETH_P_IPV6)) {
-		struct ipv6hdr *iph6 =
-			XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
-		/* This check is just to satisfy the verifier. */
-		XFW_ASSERT((void *)(iph6 + 1) <= ctx->hdr_cur.end);
-
-		int r = bpf_tcp_raw_check_syncookie_ipv6(iph6, th);
-		if (r < 0) {
-			count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
-			return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
-				"IPv6 ACK with invalid cookie, retcode=%d.", r);
-		}
-	}
+	int r = tcp_cookie_check(ctx, th);
 
 	count_traffic_stat(ctx, XFW_SYNCOOKIE_RECEIVED);
-	return XFW_CTX_CONTINUE;
+
+	return r;
 }
 
 #undef BANNER

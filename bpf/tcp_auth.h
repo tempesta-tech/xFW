@@ -127,6 +127,9 @@ tcp_auth_is_conn_outdated(const XfwGlobalCtx *ctx, const XfwTcpConnState *conn)
 static __always_inline bool
 tcp_auth_has_conn_trusted(const XfwGlobalCtx *ctx, const XfwSockAddr *addr)
 {
+	if (!ctx->cfg->rules.tcp_auth.enabled)
+		return false;
+
 	XfwTcpConnState *conn = tcp_auth_conn_lookup(addr);
 
 	if (!conn || tcp_auth_is_conn_outdated(ctx, conn))
