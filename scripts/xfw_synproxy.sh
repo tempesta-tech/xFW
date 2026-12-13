@@ -10,12 +10,16 @@ declare synproxy_lock_fd=""
 
 synproxy_lock()
 {
-	local path="/run/tempesta/xfw/synproxy.lock"
-	[[ ! -L /run/tempesta && ! -L /run/tempesta/xfw
-	   && ! -L "$synproxy_state_dir" && ! -L "$path" ]] || return 1
-	install -d -o root -g root -m 0755 /run/tempesta /run/tempesta/xfw || return 1
-	install -d -o root -g root -m 0700 "$synproxy_state_dir" || return 1
-	[[ ! -e "$path" || -f "$path" ]] || return 1
+	local dir mode=755 path="/run/tempesta/xfw/synproxy.lock"
+	# /run is recreated at boot. Set each parent's permissions before descending.
+	for dir in /run/tempesta /run/tempesta/xfw "$synproxy_state_dir"; do
+		if [[ "$dir" == "$synproxy_state_dir" ]]; then
+			mode=700
+		fi
+		[[ ! -L "$dir" ]] && mkdir -p -m "$mode" "$dir" || return 1
+		chown root:root "$dir" && chmod "=$mode" "$dir" || return 1
+	done
+	[[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || return 1
 	(umask 077; : >> "$path") || return 1
 	[[ $(stat -c %u "$path") == 0 ]] || return 1
 	chmod 0600 "$path" || return 1
@@ -37,17 +41,7 @@ synproxy_unlock()
 
 synproxy_requirements()
 {
-	local command option value
-	for command in nft flock modprobe jq; do
-		command -v "$command" >/dev/null || {
-			echo "ERROR: SYN proxy requires $command" >&2
-			return 1
-		}
-	done
-	[[ -x /usr/sbin/nft ]] || {
-		echo "ERROR: SYN proxy requires /usr/sbin/nft for the manager" >&2
-		return 1
-	}
+	local option value
 	if [[ -r "$kconfig_file" ]]; then
 		for option in NF_CONNTRACK NF_TABLES NF_TABLES_INET NF_TABLES_IPV6 NFT_CT NFT_SYNPROXY IPV6; do
 			value=$(sed -n "s/^CONFIG_${option}=//p" "$kconfig_file")
@@ -93,7 +87,6 @@ synproxy_validate_prepared()
 	   && $(stat -c %a "$synproxy_prepared") == 600 ]] || return 1
 	jq -e --arg boot "$(cat /proc/sys/kernel/random/boot_id)" \
 		--argjson ns "$(stat -Lc %i /proc/self/ns/net)" '
-		(.version == 2 or (.version == 1 and (.old_loose == 0 or .old_loose == 1))) and
 		.boot_id == $boot and .netns_inode == $ns and
 		(.owner | type == "string" and test("^[0-9a-f]{16,128}$")) and
 		(.active | type == "boolean") and
@@ -132,7 +125,7 @@ synproxy_write_prepared()
 		--argjson netns_inode "$(stat -Lc %i /proc/self/ns/net)" \
 		--argjson ifindexes "$interfaces" \
 		--argjson active "$active" \
-		'{version: 2, owner: $owner, boot_id: $boot_id, netns_inode: $netns_inode,
+		'{owner: $owner, boot_id: $boot_id, netns_inode: $netns_inode,
 		  ifindexes: $ifindexes, active: $active}' > "$temporary"; then
 		rm -f "$temporary"
 		return 1
@@ -144,7 +137,6 @@ synproxy_prepare()
 {
 	local owner="" interfaces rc=0 new_table=0 previous=0 table_status
 	local previous_interfaces previous_active
-	synproxy_requirements || return 1
 	modprobe nf_conntrack && modprobe nft_ct && modprobe nft_synproxy || return 1
 	synproxy_lock || return 1
 	if [[ -e "$synproxy_prepared" || -L "$synproxy_prepared" ]]; then
@@ -158,8 +150,7 @@ synproxy_prepare()
 		previous_active=$(jq -r '.active' "$synproxy_prepared") || rc=1
 		if [[ $rc != 0 ]]; then synproxy_unlock; return 1; fi
 	fi
-	if [[ -e "$synproxy_state_dir/state.json" || -e "$synproxy_state_dir/pending.json" ]] ||
-	   { [[ "$previous" == 1 ]] && jq -e '.active and .version == 1' "$synproxy_prepared" >/dev/null; }; then
+	if [[ -e "$synproxy_state_dir/state.json" ]]; then
 		echo "ERROR: stop the previous gateway before loading a new SYN-proxy datapath" >&2
 		synproxy_unlock
 		return 1
@@ -239,21 +230,15 @@ synproxy_release()
 	fi
 	if [[ -n "$batch" ]]; then nft -f - <<< "$batch" || return 1; fi
 	interfaces=$(jq -c '.ifindexes' "$synproxy_prepared") || return 1
-	if jq -e '.version == 1' "$synproxy_prepared" >/dev/null; then
-		if jq -e '.active' "$synproxy_prepared" >/dev/null; then
-			old_loose=$(jq -er '.old_loose' "$synproxy_prepared") || return 1
-		fi
-	elif [[ -e "$synproxy_state_dir/state.json" ]]; then
-		old_loose=$(jq -er 'select((.version | tonumber) == 2) |
-			.old_loose | tonumber | select(. == 0 or . == 1)' \
+	if [[ -e "$synproxy_state_dir/state.json" ]]; then
+		old_loose=$(jq -er '.old_loose | tonumber | select(. == 0 or . == 1)' \
 			"$synproxy_state_dir/state.json") || return 1
 	fi
 	if [[ "$old_loose" == 1 && $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_loose) == 0 ]]; then
 		sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=1 || rc=1
 	fi
 	if [[ $rc == 0 ]]; then
-		rm -f "$synproxy_state_dir/state.json" "$synproxy_state_dir/pending.json" \
-			"$synproxy_state_dir/state.json.tmp" "$synproxy_state_dir/pending.json.tmp" || rc=1
+		rm -f "$synproxy_state_dir/state.json" "$synproxy_state_dir/state.json.tmp" || rc=1
 		synproxy_write_prepared "$owner" "$interfaces" false || rc=1
 	fi
 	# Keep the owned table and dormant object: live flows need its core hooks.

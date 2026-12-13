@@ -188,14 +188,14 @@ table ReqRecord {
 }
 
 table Request {
-	proto_ver:	uint32 = 0;  // Keep the wire default so peers can detect older requests.
+	proto_ver:	uint32 = 0;  // Current protocol version is 0
 	records:	[ReqRecord];
 }
 
 root_type Request;
 
 table Response {
-	proto_ver:	uint32 = 0;	// Keep the wire default so peers can detect older responses.
+	proto_ver:	uint32 = 0;	// Current protocol version is 0
 	code:		uint32;		// Regular http code
 	message:	string;		// Text description of the success/error message
 }

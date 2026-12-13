@@ -260,9 +260,21 @@ same gateway. This draft supports address-preserving routing in the default
 conntrack zone; NAT on protected flows and GRE inner-flow proxying are not
 supported.
 
+Install the runtime tools before starting xFW in gateway mode. Gateway startup
+uses them to prepare SYN proxy even when the `tcp_synproxy` rule is disabled.
+
+```bash
+sudo apt install nftables util-linux kmod jq
+```
+
+The manager runs `/usr/sbin/nft` from `nftables`. `xfwctl` uses `nft`,
+`flock` (from `util-linux`), `modprobe` (from `kmod`), and `jq`.
+
 Set `"deployment-mode": "gw"` in `xfw.json` and configure the interfaces that
-receive the TCP traffic. Gateway mode prepares Linux SYNPROXY and creates the
-gateway-only BPF map. Protection starts when the manager receives this rule:
+receive the TCP traffic. Run `sudo /opt/tempesta/bin/xfwctl --check-req` to
+check the gateway kernel configuration. Gateway mode prepares Linux SYNPROXY
+and creates the gateway-only BPF map. Protection starts when the manager
+receives this rule:
 
 ```text
 xfw {
@@ -310,11 +322,6 @@ interface indexes, restores the owned conntrack setting and retains the
 dormant nftables translation object for established connections. If a
 configured interface was renamed while XDP is still attached, restore its
 current name to the configuration and retry the stop.
-
-When upgrading from the prefix-based draft, use its `xfwctl --stop`, upgrade
-the CLI, client library and daemon together, then reload the datapath and
-push the new rules. The RPC protocol is version 2. Existing prefix rules
-require an explicit decision to enable gateway-wide protection.
 
 The draft has build-only validation; verifier acceptance, functional behavior
 and PPS/CPS remain untested. Spoofed SYNs and invalid cookie ACKs stop in XDP;

@@ -122,7 +122,7 @@ clean: FORCE
 install:
 	@echo "Installing executables to $(BINDIR)"
 	@install -d -m 755 ${BINDIR} ${SBINDIR} ${LIBDIR} ${INCLUDEDIR}
-	install -m 755 xfwctl $(BINDIR)
+	install -m 755 scripts/xfwctl $(BINDIR)
 	install -d -m 755 $(LIBDIR)/xfw
 	install -m 644 scripts/xfw_synproxy.sh $(LIBDIR)/xfw/
 	@for dir in $(SUBDIRS); do \
