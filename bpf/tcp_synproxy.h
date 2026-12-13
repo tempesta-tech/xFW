@@ -26,8 +26,6 @@
 #include "tcp_auth.h"
 #include "tcp_common.h"
 
-const volatile bool synproxy_mode = false;
-
 SHADOW_MAP(MAP_SYNPROXY_4_BASENAME, BPF_MAP_TYPE_LPM_TRIE,
 	   XFW_SYNPROXY_MAX_TARGETS, XfwSynproxyKey4, uint8_t, BPF_F_NO_PREALLOC);
 SHADOW_MAP(MAP_SYNPROXY_6_BASENAME, BPF_MAP_TYPE_LPM_TRIE,
@@ -44,6 +42,17 @@ enum XfwSynproxyScope {
 	XFW_SYNPROXY_SCOPE_MATCH,
 };
 
+static __always_inline bool
+tcp_synproxy_enabled(const XfwGlobalCtx *ctx)
+{
+	return deployment_mode == XFW_MODE_GW
+	       && ctx->cfg->rules.synproxy.enabled;
+}
+
+/*
+ * TODO AK: revert the IP/prefixes configuration -
+ * we need to achieve this with profiles
+ */
 static __always_inline enum XfwSynproxyScope
 tcp_synproxy_scope_lookup(const XfwGlobalCtx *ctx, const struct tcphdr *th,
 			 uint32_t slot)
@@ -142,9 +151,9 @@ struct nf_conn___xfw {
 	} proto;
 } __attribute__((preserve_access_index));
 
-/* Stable values from the nf_conntrack_common/tcp UAPI headers. */
+/* Stable values from the nf_conntrack_common.h header. */
 enum {
-	XFW_CT_CONFIRMED = 1 << 3,
+	XFW_CT_CONFIRMED = 1 << 3,	/* IPS_CONFIRMED */
 	XFW_CT_FIN_WAIT = 4,
 	XFW_CT_CLOSE = 8,
 };
@@ -157,13 +166,6 @@ extern struct nf_conn *bpf_xdp_ct_lookup(struct xdp_md *ctx,
 				       uint32_t opts_len) __ksym __weak;
 extern void bpf_ct_release(struct nf_conn *ct) __ksym __weak;
 
-enum XfwSynproxyConn {
-	XFW_SYNPROXY_CONN_ERROR = -1,
-	XFW_SYNPROXY_CONN_MISSING,
-	XFW_SYNPROXY_CONN_CONFIRMED,
-	XFW_SYNPROXY_CONN_CLOSING,
-};
-
 static __always_inline int
 tcp_synproxy_conn_lookup(const XfwGlobalCtx *ctx, const struct tcphdr *th)
 {
@@ -174,24 +176,25 @@ tcp_synproxy_conn_lookup(const XfwGlobalCtx *ctx, const struct tcphdr *th)
 	struct bpf_sock_tuple tuple = {0};
 	uint32_t tuple_len;
 
-	if (!bpf_ksym_exists(bpf_xdp_ct_lookup)
-	    || !bpf_ksym_exists(bpf_ct_release)
-	    || !bpf_core_type_exists(struct nf_conn___xfw))
-		return XFW_SYNPROXY_CONN_ERROR;
+	VERIFY_TRUE_OR_RETURN(bpf_ksym_exists(bpf_xdp_ct_lookup)
+			      && bpf_ksym_exists(bpf_ct_release)
+			      && bpf_core_type_exists(struct nf_conn___xfw),
+			      -EPIPE);
 
 	if (ctx->ipver == bpf_htons(ETH_P_IP)) {
 		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
 		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      XFW_SYNPROXY_CONN_ERROR);
+				      -EINVAL);
 		tuple.ipv4.saddr = iph->saddr;
 		tuple.ipv4.daddr = iph->daddr;
 		tuple.ipv4.sport = th->source;
 		tuple.ipv4.dport = th->dest;
 		tuple_len = sizeof(tuple.ipv4);
 	} else {
-		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
+		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off,
+						  struct ipv6hdr);
 		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      XFW_SYNPROXY_CONN_ERROR);
+				      -EINVAL);
 		xfw_ipv6_addr_cpy(tuple.ipv6.saddr, &iph->saddr);
 		xfw_ipv6_addr_cpy(tuple.ipv6.daddr, &iph->daddr);
 		tuple.ipv6.sport = th->source;
@@ -200,25 +203,20 @@ tcp_synproxy_conn_lookup(const XfwGlobalCtx *ctx, const struct tcphdr *th)
 	}
 
 	struct nf_conn *ct = bpf_xdp_ct_lookup(ctx->ctx, &tuple, tuple_len,
-					    &opts, sizeof(opts));
-	if (!ct)
-		return opts.error == -ENOENT
-			? XFW_SYNPROXY_CONN_MISSING : XFW_SYNPROXY_CONN_ERROR;
+					       &opts, sizeof(opts));
+	if (!ct) {
+		VERIFY_TRUE_OR_RETURN(opts.error == -ENOENT, -ENOENT);
+		return -ENOENT;
+	}
 
 	const struct nf_conn___xfw *view = (const void *)ct;
 	unsigned long status = READ_ONCE(view->status);
-	uint8_t state = 0;
-	if ((status & XFW_CT_CONFIRMED) && th->syn && !th->ack)
-		state = READ_ONCE(view->proto.tcp.state);
+	uint8_t state = (status & XFW_CT_CONFIRMED)
+			? READ_ONCE(view->proto.tcp.state)
+			: -ENOENT;
 	bpf_ct_release(ct);
 
-	if (!(status & XFW_CT_CONFIRMED))
-		return XFW_SYNPROXY_CONN_MISSING;
-	/* Retain the kernel's closing state until its normal expiry. */
-	if (th->syn && !th->ack && state >= XFW_CT_FIN_WAIT
-	    && state <= XFW_CT_CLOSE)
-		return XFW_SYNPROXY_CONN_CLOSING;
-	return XFW_SYNPROXY_CONN_CONFIRMED;
+	return state;
 }
 
 static __always_inline int64_t
@@ -285,27 +283,19 @@ tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 	return bpf_tcp_raw_gen_syncookie_ipv6(iph, &c.th, tcp_len);
 }
 
-static __always_inline int
-tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
-{
-	if (ctx->ipver == bpf_htons(ETH_P_IP)) {
-		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      -EINVAL);
-		return bpf_tcp_raw_check_syncookie_ipv4(iph, th);
-	}
-	struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
-	VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end, -EINVAL);
-	return bpf_tcp_raw_check_syncookie_ipv6(iph, th);
-}
-
 /*
- * This map is bookkeeping for ordinary TCP auth after removing proxy policy.
+ * Keep learned state current while TCP auth is disabled.
+ *
+ * When enabled, the ordinary ingress filter checks trust before applying
+ * FIN or RST.
  */
 static __always_inline void
 tcp_synproxy_auth_close(const XfwGlobalCtx *ctx, const struct tcphdr *th,
 			const XfwSockAddr *addr)
 {
+	if (ctx->cfg->rules.tcp_auth.enabled)
+		return;
+
 	if (th->rst) {
 		tcp_auth_conn_delete(addr);
 	}
@@ -317,35 +307,68 @@ tcp_synproxy_auth_close(const XfwGlobalCtx *ctx, const struct tcphdr *th,
 }
 
 static __always_inline int
-tcp_synproxy_filter(XfwGlobalCtx *ctx, struct tcphdr *th,
-		    const XfwSockAddr *addr)
+tcp_synproxy_ack_filter(XfwGlobalCtx *ctx, struct tcphdr *th,
+			const XfwSockAddr *addr)
 {
-	if (!th->source || !th->dest)
+	XfwSynproxyScope scope = tcp_synproxy_scope_match(ctx, th);
+	if (scope == XFW_SYNPROXY_SCOPE_ERROR)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+	if (scope == XFW_SYNPROXY_SCOPE_NONE) {
+		return XFW_CTX_PASS;
 
 	int r = tcp_synproxy_conn_lookup(ctx, th);
-	if (r == XFW_SYNPROXY_CONN_CONFIRMED) {
+	if (r < 0 && r != -ENOENT)
+		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+
+	if (r >= 0) {
+		/* Netfilter CT confirmed flow. */
 		tcp_synproxy_auth_close(ctx, th, addr);
 		return XFW_CTX_CONTINUE;
 	}
-	if (r != XFW_SYNPROXY_CONN_MISSING)
+
+	/* Not flow found in Netfilter CT. */
+	int r = tcp_cookie_check(ctx, th);
+
+	count_traffic_stat(ctx, XFW_SYNPROXY_RECEIVED);
+	if (r == XFW_CTX_CONTINUE)
+		tcp_auth_conn_add(addr);
+
+	return r;
+}
+
+static __always_inline int
+tcp_synproxy_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th,
+			const XfwSockAddr *addr)
+{
+	XfwSynproxyScope scope = tcp_synproxy_scope_match(ctx, th);
+	if (scope == XFW_SYNPROXY_SCOPE_ERROR)
+		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+	if (scope == XFW_SYNPROXY_SCOPE_NONE) {
+		return XFW_CTX_PASS;
+
+	int r = tcp_synproxy_conn_lookup(ctx, th);
+	if (r < 0 && r != -ENOENT)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
 
-	if (th->fin || th->rst || (th->syn ^ th->ack) != 1)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
-	int len = tcp_segment_len(ctx, th);
-	if (len < 0)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
-	if (!th->syn) {
-		if (tcp_synproxy_ack_filter(ctx, th))
-			return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
-		tcp_auth_conn_add(addr);
-		count_traffic_stat(ctx, XFW_SYNPROXY_RECEIVED);
-		/* No packet changes: Linux SYNPROXY owns the backend handshake. */
+	if (r >= 0) {
+		/* Netfilter CT confirmed flow. */
+		tcp_synproxy_auth_close(ctx, th, addr);
 		return XFW_CTX_CONTINUE;
 	}
-	if (len != th->doff * 4)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+
+	/* Not flow found in Netfilter CT. */
+	if (r >= XFW_CT_FIN_WAIT && r <= XFW_CT_CLOSE)
+		/*
+		 * Drop the new SYN if its tuple still has a confirmed CT
+		 * entry in FIN_WAIT through CLOSE.
+		 * Let the old flow finish teardown.
+		 */
+		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED,
+					 "TCP SYN on closing connection");
+
+	if (unlikely(tcp_segment_len(ctx, th) < 0))
+		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED,
+					 "bad IP/TCP length in SYN");
 
 	XfwTCPOpts opts = {0};
 	int64_t cookie = tcp_synproxy_gen_cookie(ctx, th, &opts);

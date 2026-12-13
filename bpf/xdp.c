@@ -384,7 +384,8 @@ in_process_l3(XfwGlobalCtx *ctx, XfwIpLpmKey *src_ip_key)
 		xfw_ipv4_to_ipv6_mapped(iph4->saddr, ctx->ilog_addr.addr32);
 		/* Any MF bit or non-zero fragment offset means fragmented IPv4. */
 		if ((bpf_htons(iph4->frag_off) & 0x3fff) != 0)
-			return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_IP4_FRAGMENTED_INGRESS);
+			return XFW_MAKE_CTX_DROP(ctx,
+					XFW_DROP_IP4_FRAGMENTED_INGRESS);
 
 		ptrdiff_t ip_off = (void *)iph4 - XFW_CTX_DATA_BGN(ctx->ctx);
 		XFW_ASSERT(ip_off >= 0 && ip_off <= L3_OFF_MAX);
@@ -406,7 +407,8 @@ in_process_l3(XfwGlobalCtx *ctx, XfwIpLpmKey *src_ip_key)
 		int proto = skip_ip6hdrext(&ctx->hdr_cur, iph6->nexthdr);
 		if (unlikely(proto < 0)) {
 			if (proto == -EFBIG)
-				return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_IP6_FRAGMENTED_INGRESS);
+				return XFW_MAKE_CTX_DROP(ctx,
+						XFW_DROP_IP6_FRAGMENTED_INGRESS);
 
 			return XFW_MAKE_CTX_DROP(ctx,
 						 XFW_DROP_IP6_BADHDR_INGRESS);
@@ -434,19 +436,33 @@ in_process_l3(XfwGlobalCtx *ctx, XfwIpLpmKey *src_ip_key)
 }
 
 /**
- * Handle SYN cookies after SYN rate limiting in tcp_flags_filter().
+ * Handle SYN cookies or proxy after SYN rate limiting.
  */
 static __always_inline int
 tcp_rcv_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 {
+	/*
+	 * Rate limit all SYNs before SYN cookies.
+	 *
+	 * A SYN cookie costs a listening socket lookup and SYN-ACK generation,
+	 * so the mechanism has limited capacity. Rate limiting all SYNs may
+	 * drop many legitimate SYNs, since a SYN flood makes up most of the
+	 * ingress SYNs, but it keeps established TCP connections and UDP
+	 * traffic alive. Otherwise, if SYN cookies alone cannot keep up with
+	 * the flood, the CPUs saturate and the NIC RX rings overflow, dropping
+	 * all traffic.
+	 */
+	CHAIN(syn_rlimit, ctx);
+
 	/* If a SYN cookie was generated, processing stops immediately. */
-	if (deployment_mode == XFW_MODE_HOST
-	    && ctx->cfg->rules.syncookie.enabled)
+	if (tcp_syncookie_enabled(ctx))
 		CHAIN(tcp_syncookies_syn_filter, ctx, th);
 
-	if (deployment_mode == XFW_MODE_SCRUBBER
-	    && ctx->cfg->rules.tcp_syn_drop.enabled)
+	if (tcp_syn_drop_enabled(ctx))
 		CHAIN(tcp_syn_drop_filter, ctx, th);
+
+	if (tcp_synproxy_enabled(ctx))
+		CHAIN(tcp_synproxy_syn_filter, ctx, th);
 
 	/* We do not add the connection to the trusted set here.
 	 * The trusted entry will be created later in tc.c, which is less
@@ -455,35 +471,21 @@ tcp_rcv_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 	return XFW_CTX_CONTINUE;
 }
 
-/**
- * Filter incoming ACK packets.
- *
- * 1. If SYN cookies are disabled or flood mode is inactive → fall back to
- *    the normal TCP flow filter.
- * 2. If a trusted flow entry already exists → continue.
- * 3. Otherwise, call SYN-cookie-specific check.
- * 4. If valid, trust the flow on ingress.
- */
 static __always_inline int
-tcp_rcv_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
+__tcp_rcv_ack_syncookie(const XfwGlobalCtx *ctx, struct tcphdr *th,
+			const XfwSockAddr *addr)
 {
-	/* Fast path - no SYN cookies. */
-	if (deployment_mode != XFW_MODE_HOST
-	    || !ctx->cfg->rules.syncookie.enabled)
-		return tcp_flow_conn_ingress_filter(ctx, TCP_FLOW_EVENT_NORMAL);
-
-	XfwTcpSynCookieTs *ts = __tcp_get_tcp_syncookie_ts();
+	XfwTcpSynCookieTs *ts = __tcp_get_syncookie_ts();
 	XFW_ASSERT(ts);
 
-	/* Fast path - syncookies flood mode is inactive. */
 	if (!tcp_syncookies_flood_mode(ctx, ts))
-		return tcp_flow_conn_ingress_filter(ctx, TCP_FLOW_EVENT_NORMAL);
+		return tcp_flow_conn_ingress_filter(ctx, TCP_AUTH_EVENT_NORMAL);
 
-	/* Can rely only on connections that are up-to-date */
-	if (ctx->cfg->rules.tcp_flow.enabled && tcp_flow_has_conn(ctx))
+	/* Do not check SYN cookie if the ACK belongs to a known flow. */
+	if (tcp_flow_has_conn(ctx, addr))
 		return XFW_CTX_CONTINUE;
 
-	/* Perform SYN-cookie-specific ACK validation */
+	/* Perform SYN-cookie-specific ACK validation. */
 	CHAIN(tcp_syncookies_ack_filter, ctx, th);
 
 	/*
@@ -499,6 +501,58 @@ tcp_rcv_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 	tcp_flow_conn_add(ctx);
 
 	return XFW_CTX_CONTINUE;
+}
+
+/**
+ * SYN proxy uses SYN cookies for SYN segments authentication.
+ * While SYN cookies aren't executed if the local host is not in flood mode,
+ * SYN proxy must always be fully executed.
+ *
+ * Thus, logic of this function is similar, but simpler, to
+ * __tcp_rcv_ack_syncookie().
+ */
+static __always_inline int
+__tcp_rcv_ack_synproxy(const XfwGlobalCtx *ctx, struct tcphdr *th,
+		       const XfwSockAddr *addr)
+{
+	/*
+	 * Do not check SYN cookie if the ACK belongs to a known flow,
+	 * i.e. this is a data ACK, not handshake completing ACK.
+	 */
+	if (tcp_auth_has_conn_trusted(ctx, addr))
+		return XFW_CTX_CONTINUE;
+
+	CHAIN(tcp_synproxy_ack_filter, ctx, th, addr);
+
+	/*
+	 * SYN proxy passed the handshake completing ACK, now track the flow as
+	 * known.
+	 */
+	tcp_auth_conn_add(addr);
+
+	return XFW_CTX_CONTINUE;
+}
+
+/**
+ * Filter ingress TCP ACK segments.
+ * These may be regular ACKs or ACKs finishing TCP handshake.
+ */
+static __always_inline int
+tcp_rcv_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th,
+		   const XfwSockAddr *addr)
+{
+	if (tcp_syncookie_enabled(ctx))
+		return __tcp_rcv_ack_syncookie(ctx, th, addr);
+
+	if (tcp_synproxy_enabled(ctx))
+		return __tcp_rcv_ack_synproxy(ctx, th);
+
+	/*
+	 * Scrubber mode and/or no specific filtering for ACK segments
+	 * by SYN cookies or proxy.
+	 */
+	return tcp_auth_conn_ingress_filter(ctx, addr,
+					    TCP_AUTH_EVENT_NORMAL);
 }
 
 /**
@@ -536,39 +590,6 @@ tcp_rcv_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 static __always_inline int
 tcp_flags_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 {
-	/*
-	 * Apply the SYN limit before selector/conntrack lookups or cookie work.
-	 * Limiting SYN flood work leaves CPU time for established TCP and UDP.
-	 * Preserve the FIN, RST, SYN-ACK precedence used below.
-	 */
-	if (th->syn && !th->ack && !th->fin && !th->rst) {
-		count_traffic_stat(ctx, XFW_SYN);
-		CHAIN(syn_rlimit, ctx);
-	}
-
-	/* Source ALLOW has already bypassed this stage, as with host cookies. */
-	if (deployment_mode == XFW_MODE_GW && synproxy_mode) {
-		enum XfwSynproxyScope scope = tcp_synproxy_scope_match(ctx, th);
-		if (scope == XFW_SYNPROXY_SCOPE_ERROR)
-			return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
-		if (scope == XFW_SYNPROXY_SCOPE_MATCH) {
-			if (th->fin) {
-				count_traffic_stat(ctx, XFW_FIN);
-			}
-			else if (th->rst) {
-				count_traffic_stat(ctx, XFW_RST);
-				CHAIN(rst_rlimit, ctx);
-			}
-			else if (th->syn && th->ack) {
-				count_traffic_stat(ctx, XFW_SYNACK);
-			}
-			else if (th->ack) {
-				count_traffic_stat(ctx, XFW_ACK);
-			}
-			return tcp_synproxy_filter(ctx, th, addr);
-		}
-	}
-
 	/* FIN: track connection for closing. */
 	if (th->fin) {
 		count_traffic_stat(ctx, XFW_FIN);
@@ -595,6 +616,7 @@ tcp_flags_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 
 	/* SYN-only: Authenticate the connection if all checks pass. */
 	if (th->syn) {
+		count_traffic_stat(ctx, XFW_SYN);
 		return tcp_rcv_syn_filter(ctx, th);
 	}
 
@@ -674,7 +696,10 @@ in_process_l4(XfwGlobalCtx *ctx, XfwIpLpmKey *src_ip_key)
 		};
 		CHAIN(icmp_filter, ctx, &key);
 		CHAIN(src_filter_ip, ctx, src_ip_key);
-		/* ICMP has no destination port, so dst rules cannot refine this path. */
+		/*
+		 * ICMP has no destination port, so dst rules cannot refine
+		 * this path.
+		 */
 		return XFW_CTX_PASS;
 	};
 	case XFW_L4_PROTO_GRE:
