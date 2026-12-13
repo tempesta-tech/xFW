@@ -49,7 +49,6 @@ enum {
 typedef struct {
 	uint8_t			deployment_mode;
 	bool			dns;
-	bool			synproxy;
 } XfwLoadMode;
 
 /*
@@ -157,7 +156,6 @@ usage(const char *prog)
 		"\n"
 		"Load modes (default: host without DNS):\n"
 		"  host, gw, or scrubbing; combine with dns in either order\n"
-		"  gw also accepts synproxy; all tokens may appear in any order\n"
 		"  dns alone is shorthand for host,dns\n"
 		"\n"
 		"Examples:\n"
@@ -193,12 +191,6 @@ parse_load_mode(const char *name, XfwLoadMode *mode)
 				goto invalid;
 			mode->dns = true;
 		}
-		else if (len == sizeof("synproxy") - 1
-			 && !memcmp(token, "synproxy", len)) {
-			if (mode->synproxy)
-				goto invalid;
-			mode->synproxy = true;
-		}
 		else {
 			for (i = 0; i < ARRAY_SIZE(deployment_modes); i++) {
 				if (len == strlen(deployment_modes[i].name)
@@ -216,10 +208,6 @@ parse_load_mode(const char *name, XfwLoadMode *mode)
 		if (!end)
 			break;
 	}
-	if (mode->synproxy && mode->deployment_mode != XFW_MODE_GW) {
-		fprintf(stderr, "SYN proxy requires gateway ('gw') mode\n");
-		goto invalid;
-	}
 	return 0;
 
 invalid:
@@ -235,7 +223,9 @@ synproxy_conntrack_btf(const struct btf *btf)
 		&& btf__find_by_name_kind(btf, "nf_conn", BTF_KIND_STRUCT) > 0;
 }
 
-/* Check real kernel symbols without loading BPF feature-probe programs. */
+/**
+ * Check real kernel symbols without loading BPF feature-probe programs.
+ */
 static int
 check_synproxy_support(void)
 {
@@ -533,7 +523,6 @@ set_load_mode(struct bpf_object *obj, const XfwProg *desc,
 	const struct btf_type *datasec;
 	uint8_t deployment = mode->deployment_mode;
 	uint8_t dns = mode->dns;
-	uint8_t synproxy = mode->synproxy;
 	void *data;
 	size_t data_size;
 	int id, r;
@@ -560,12 +549,9 @@ set_load_mode(struct bpf_object *obj, const XfwProg *desc,
 	if (r)
 		return r;
 
-	r = set_rodata_variable(btf, datasec, data, data_size,
-				"deployment_mode", &deployment, sizeof(deployment));
-	if (r || desc != &main_xdp)
-		return r;
 	return set_rodata_variable(btf, datasec, data, data_size,
-				   "synproxy_mode", &synproxy, sizeof(synproxy));
+				   "deployment_mode", &deployment,
+				   sizeof(deployment));
 }
 
 static int
@@ -727,6 +713,7 @@ load_program(const XfwProg *desc, const char *pin_root,
 	size_t i;
 	int r, ncpus = 0;
 
+	// TODO AK: this must be on gateway mode.
 	if (desc == &main_xdp && mode->synproxy) {
 		r = check_synproxy_support();
 		if (r)

@@ -312,7 +312,51 @@ tcp_cookie_make_synack(XfwGlobalCtx *ctx, struct tcphdr *th, uint32_t cookie,
 		iph->payload_len = bpf_htons(tcp_len);
 		th->check = tcp_ipv6_csum(iph, tcp_len, csum);
 	}
+
 	return 0;
+}
+
+/*
+ * Use raw SYN cookie verification API.
+ *
+ * bpf_tcp_check_syncookie() return -EINVAL for disables tcp_syncookies
+ * or bad TCP or IP header lengths, -ENOENT for no recent overflow or
+ * unexpected TCP flags. This makes hard to process the function return
+ * code.
+ *
+ * There was a patch to fix this, it was rejected, it seems because of
+ * API backward compatibility. Reference:
+ * https://groups.google.com/g/clang-built-linux/c/Ehb-mZnip-E/m/nRWGW24PBAAJ
+ */
+static __always_inline int
+tcp_cookie_check(XfwGlobalCtx *ctx, struct tcphdr *th)
+{
+	if (ctx->ipver == bpf_ntohs(ETH_P_IP)) {
+		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
+		/* This check is just to satisfy the verifier. */
+		XFW_ASSERT((void *)(iph + 1) <= ctx->hdr_cur.end);
+
+		int r = bpf_tcp_raw_check_syncookie_ipv4(iph4, th);
+		if (r < 0) {
+			count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
+			return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
+				"IPv4 ACK with invalid cookie, retcode=%d.", r);
+		}
+	}
+	else if (ctx->ipver == bpf_ntohs(ETH_P_IPV6)) {
+		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
+		/* This check is just to satisfy the verifier. */
+		XFW_ASSERT((void *)(iph + 1) <= ctx->hdr_cur.end);
+
+		int r = bpf_tcp_raw_check_syncookie_ipv6(iph, th);
+		if (r < 0) {
+			count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
+			return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
+				"IPv6 ACK with invalid cookie, retcode=%d.", r);
+		}
+	}
+
+	return XFW_CTX_CONTINUE;
 }
 
 /*
