@@ -55,11 +55,7 @@ declare -r logger_bin_path="$project_path/sbin/$logger_name"
 declare -r logger_cfg_file="${TFW_LOG_CFG_FILE:-/etc/tempesta/xfw_logger.json}"
 declare -i start_stop_timeout=5 # 5s timeout for daemons to start/stop
 
-# Source-tree fallback keeps the helper available before installation.
 synproxy_helper="$project_path/lib/xfw/xfw_synproxy.sh"
-if [[ ! -r "$synproxy_helper" ]]; then
-	synproxy_helper="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/scripts/xfw_synproxy.sh"
-fi
 if [[ -r "$synproxy_helper" ]]; then
 	source "$synproxy_helper"
 fi

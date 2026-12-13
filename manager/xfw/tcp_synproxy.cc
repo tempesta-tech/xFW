@@ -75,13 +75,13 @@ lock_lifecycle()
 void
 write_all(int fd, const std::string &text)
 {
-	size_t offset = 0;
-	while (offset < text.size()) {
-		ssize_t written = write(fd, text.data() + offset, text.size() - offset);
-		if (written < 0 && errno == EINTR)
+	size_t off = 0;
+	while (off < text.size()) {
+		ssize_t n = write(fd, text.data() + off, text.size() - off);
+		if (n < 0 && errno == EINTR)
 			continue;
-		verify(written > 0, "Unable to write SYN-proxy configuration");
-		offset += written;
+		verify(n > 0, "Unable to write SYN-proxy configuration");
+		off += n;
 	}
 }
 
@@ -94,19 +94,22 @@ read_json_file(const std::string &path)
 	       && info.st_uid == 0 && !(info.st_mode & 0077)
 	       && info.st_size <= 4 * 1024 * 1024,
 	       "Unsafe SYN-proxy state file {}", path);
+
 	std::string text;
-	char buffer[4096];
-	ssize_t count;
-	while ((count = read(fd.get(), buffer, sizeof(buffer))) != 0) {
-		if (count < 0 && errno == EINTR)
+	char buf[4096];
+	ssize_t n;
+	while ((n = read(fd.get(), buf, sizeof(buf))) != 0) {
+		if (n < 0 && errno == EINTR)
 			continue;
-		verify(count > 0, "Unable to read SYN-proxy state {}", path);
-		text.append(buffer, count);
+		verify(n > 0, "Unable to read SYN-proxy state {}", path);
+		text.append(buf, n);
 		verify(text.size() <= 4 * 1024 * 1024, "SYN-proxy state is too large");
 	}
+
 	Tree tree;
 	std::istringstream input(text);
 	boost::property_tree::read_json(input, tree);
+
 	return tree;
 }
 
@@ -115,12 +118,15 @@ save_json(const std::string &path, const Tree &tree)
 {
 	std::ostringstream text;
 	boost::property_tree::write_json(text, tree, false);
-	const std::string temporary = path + ".tmp";
-	unlink(temporary.c_str());
-	FdGuard fd(open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL
-			 | O_CLOEXEC | O_NOFOLLOW, 0600), temporary);
+	const std::string tmp = path + ".tmp";
+	unlink(tmp.c_str());
+
+	FdGuard fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+				     | O_NOFOLLOW, 0600),
+		   tmp);
 	write_all(fd.get(), text.str());
-	verify(fsync(fd.get()) == 0 && rename(temporary.c_str(), path.c_str()) == 0,
+	verify(fsync(fd.get()) == 0
+	       && rename(tmp.c_str(), path.c_str()) == 0,
 	       "Unable to commit SYN-proxy state {}", path);
 }
 
@@ -135,26 +141,28 @@ nft(const std::string &input, bool list = false)
 	FdGuard reader(descriptors[0]);
 	std::optional<FdGuard> writer(std::in_place, descriptors[1]);
 	posix_spawn_file_actions_t actions;
-	verify(posix_spawn_file_actions_init(&actions) == 0, "Unable to initialize nft process");
-	int error = posix_spawn_file_actions_adddup2(&actions, source.get(), STDIN_FILENO);
-	error = error ?: posix_spawn_file_actions_adddup2(&actions, writer->get(), STDOUT_FILENO);
-	error = error ?: posix_spawn_file_actions_adddup2(&actions, writer->get(), STDERR_FILENO);
+	verify(posix_spawn_file_actions_init(&actions) == 0,
+	       "Unable to initialize nft process");
+	int r = posix_spawn_file_actions_adddup2(&actions, source.get(), STDIN_FILENO);
+	r = r ?: posix_spawn_file_actions_adddup2(&actions, writer->get(), STDOUT_FILENO);
+	r = r ?: posix_spawn_file_actions_adddup2(&actions, writer->get(), STDERR_FILENO);
 	char *apply_args[] = {const_cast<char *>("nft"), const_cast<char *>("-f"),
 		const_cast<char *>("-"), nullptr};
 	char *list_args[] = {const_cast<char *>("nft"), const_cast<char *>("-j"),
 		const_cast<char *>("list"), const_cast<char *>("table"),
 		const_cast<char *>("inet"), const_cast<char *>("xfw_synproxy"), nullptr};
 	pid_t child = -1;
-	if (!error)
-		error = posix_spawn(&child, "/usr/sbin/nft", &actions, nullptr,
-			list ? list_args : apply_args, environ);
+	if (!r)
+		r = posix_spawn(&child, "/usr/sbin/nft", &actions, nullptr,
+				list ? list_args : apply_args, environ);
 	posix_spawn_file_actions_destroy(&actions);
-	verify(error == 0, "Unable to execute nft: {}", std::strerror(error));
+	verify(r == 0, "Unable to execute nft: {}", std::strr(r));
 	bool exited = false;
 	auto process_guard = std::experimental::scope_exit([&] {
 		if (!exited) {
 			kill(child, SIGKILL);
-			while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+			while (waitpid(child, nullptr, 0) < 0 && errno == EINTR)
+				;
 		}
 	});
 	/* Close the parent's writer so EOF is observable after the child exits. */
@@ -199,23 +207,37 @@ prepared()
 	       "SYN-proxy preparation directory is unavailable or unsafe");
 	Tree tree = read_json_file(state_dir + "prepared.json");
 	verify(tree.get<bool>("active"), "SYN-proxy startup capability is inactive");
-	verify(tree.get<unsigned>("version") == 2,
-	       "Stop the gateway before upgrading from destination-scoped SYN proxy");
 	verify(stat("/proc/self/ns/net", &netns) == 0
 	       && tree.get<uint64_t>("netns_inode") == netns.st_ino,
 	       "SYN-proxy preparation belongs to a different network namespace");
+
+	/*
+	 * xfwctl records the kernel boot ID in prepared.json. A manager restart
+	 * sees the same ID. A reboot changes it, so we can reject stale state
+	 * even if the namespace inode and interface indexes have been reused.
+	 */
 	std::ifstream boot("/proc/sys/kernel/random/boot_id");
 	std::string boot_id;
 	std::getline(boot, boot_id);
 	verify(!boot_id.empty() && tree.get<std::string>("boot_id") == boot_id,
 	       "SYN-proxy preparation belongs to a different boot");
+
+	/*
+	 * xfwctl encodes 16 random bytes as lowercase hex in prepared.json.
+	 * Check that every character in the saved token is a lowercase hex digit.
+	 */
 	const auto owner = tree.get<std::string>("owner");
 	verify(owner.size() >= 16 && owner.size() <= 128
 	       && owner.find_first_not_of("0123456789abcdef") == std::string::npos,
 	       "Invalid SYN-proxy ownership token");
+
 	Tree table;
 	std::istringstream input(nft({}, true));
 	boost::property_tree::read_json(input, table);
+	/*
+	 * xfwctl also puts the token in the table comment when creating it.
+	 * Require a match before modifying a table named inet xfw_synproxy.
+	 */
 	bool owned = false;
 	for (const auto &entry : table.get_child("nftables")) {
 		auto comment = entry.second.get_optional<std::string>("table.comment");
@@ -223,6 +245,7 @@ prepared()
 			owned = true;
 	}
 	verify(owned, "SYN-proxy nft table ownership does not match preparation");
+
 	return tree;
 }
 
@@ -247,13 +270,31 @@ int
 saved_loose()
 {
 	Tree tree = read_json_file(state_path);
-	verify(tree.get<unsigned>("version") == 2,
-	       "Stop the gateway before upgrading from destination-scoped SYN proxy");
 	int old = tree.get<int>("old_loose");
 	verify(old == 0 || old == 1, "Invalid saved nf_conntrack_tcp_loose");
 	return old;
 }
 
+/**
+ * /proc/sys/net/netfilter/nf_conntrack_tcp_loose controls whether conntrack can
+ * start tracking a TCP connection, after it missed the opening SYN:
+ *
+ *   1 (default): An ACK with no matching conntrack entry can cause conntrack to
+ *     create an entry for a connection it assumes is already established.
+ *
+ *   0: Conntrack declines to create an entry from that ACK. The packet reaches
+ *      nftables with ct state invalid, and the matching firewall rule decides
+ *      what happens next.
+ *
+ * xFW needs 0 because XDP answers the SYN itself. Conntrack never sees the
+ * original SYN or the SYN-ACK sent by XDP. The client’s final ACK is therefore
+ * the first packet conntrack sees for that tuple. With 0, xFW’s ct state invalid
+ * rule hands that ACK to Linux SYNPROXY, which validates the cookie and starts
+ * the server-side handshake.
+ *
+ * With 1, conntrack can pick up the flow from the ACK, causing it to miss the
+ * handoff rule.
+ */
 void
 enable_strict()
 {
@@ -264,7 +305,6 @@ enable_strict()
 		return;
 	}
 	Tree tree;
-	tree.put("version", 2);
 	tree.put("old_loose", current);
 	save_json(state_path, tree);
 	if (current)
@@ -285,10 +325,17 @@ install_nft(const Tree &metadata, uint64_t until)
 	const uint64_t now = now_ns();
 	const bool handoff = until > now;
 	std::ostringstream batch;
-	batch << "add set inet xfw_synproxy handoff_iif { type iface_index; flags timeout; }\n"
-	      << "flush set inet xfw_synproxy handoff_iif\n";
+	/*
+	 * Keep ingress interface indexes in a named set shared by IPv4 and
+	 * IPv6. The timeout flag lets each entry expire after proxy disable.
+	 */
+	batch << "add set inet xfw_synproxy handoff_iif"
+	      << " { type iface_index; flags timeout; }\n";
+	/* Clear old indexes and their timeouts before applying this update. */
+	batch << "flush set inet xfw_synproxy handoff_iif\n";
+
 	if (handoff) {
-		std::string elements, timeout;
+		std::string devs, timeout;
 		if (until != UINT64_MAX) {
 			auto remaining = std::chrono::nanoseconds(until - now);
 			auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining);
@@ -299,51 +346,108 @@ install_nft(const Tree &metadata, uint64_t until)
 			char name[IF_NAMESIZE];
 			verify(index && if_indextoname(index, name),
 			       "Prepared SYN-proxy interface disappeared");
-			elements += (elements.empty() ? "" : ", ") + std::to_string(index) + timeout;
+			devs += (devs.empty() ? "" : ", ") + std::to_string(index)
+				+ timeout;
 		}
-		verify(!elements.empty(), "SYN-proxy preparation contains no interfaces");
-		batch << "add element inet xfw_synproxy handoff_iif { " << elements << " }\n";
+		verify(!devs.empty(), "SYN-proxy preparation contains no interfaces");
+
+		/*
+		 * Each element is one prepared ingress ifindex. While enabled,
+		 * entries stay in the set. During the grace period each gets
+		 * the remaining time to accept ACKs for outstanding cookies.
+		 */
+		batch << "add element inet xfw_synproxy handoff_iif { " << devs
+		      << " }\n";
 	}
+
 	/*
-	 * XDP challenges both local and forwarded destinations. Consume the ACK
-	 * only after the site's INPUT or FORWARD ACLs have authorized the packet.
+	 * XDP challenges SYNs for both local services (INPUT) and hosts
+	 * reached through the gateway (FORWARD).
 	 */
 	for (const auto &[hook, chain] : {std::pair{"input", "local_ack"},
-					  std::pair{"forward", "ack"}}) {
+					  std::pair{"forward", "ack"}})
+	{
 		std::string name = std::string("inet xfw_synproxy ") + chain;
-		batch << "add chain " << name << "\nflush chain " << name << "\n"
-		      << "delete chain " << name << "\n";
+
+		/* Ensure the chain exists so cleanup also works on first use. */
+		batch << "add chain " << name << "\n";
+
+		/* Empty the chain and release its rules' references to the set. */
+		batch << "flush chain " << name << "\n";
+
+		/* Remove the old chain and its hook before rebuilding or stopping. */
+		batch << "delete chain " << name << "\n";
+
 		if (!handoff)
 			continue;
-		batch << "add chain " << name << " { type filter hook " << hook
+
+		/*
+		 * Attach at priority 10, after the usual filter priority of 0.
+		 * Site ACLs must run earlier to filter ACKs the proxy consumes.
+		 * A return here uses the accept policy and later chains can run.
+		 */
+		batch << "add chain " << name
+		      << " { type filter hook " << hook
 		      << " priority 10; policy accept; }\n";
+
 		std::string rule = "add rule " + name;
-		batch << rule << " ct state != invalid return\n"
-		      << rule << " meta l4proto != tcp return\n"
-		      << rule << " meta iif != @handoff_iif return\n"
-		      << rule << " tcp flags & (fin | syn | rst | ack) == ack synproxy name \"handoff\"\n"
-		      << rule << " drop\n";
+
+		/*
+		 * Skip all states except INVALID. Strict conntrack missed the
+		 * SYN answered by XDP, so even a valid cookie ACK is INVALID.
+		 */
+		batch << rule << " ct state != invalid return\n";
+
+		/* Leave non-TCP traffic to the rest of the firewall. */
+		batch << rule << " meta l4proto != tcp return\n";
+
+		/* Skip packets whose incoming interface is outside our set. */
+		batch << rule << " meta iif != @handoff_iif return\n";
+
+		/*
+		 * Match ACK with FIN, SYN and RST clear. The "handoff" SYNPROXY
+		 * object created by xfwctl validates the cookie. It consumes a
+		 * valid ACK and starts the server handshake, or drops a bad ACK.
+		 */
+		batch << rule << " tcp flags & (fin | syn | rst | ack) == ack"
+				 " synproxy name \"handoff\"\n";
+
+		/* Drop any remaining INVALID TCP on the selected interfaces. */
+		batch << rule << " drop\n";
 	}
+
+	/*
+	 * After removing both chains, delete their set. The named SYNPROXY
+	 * object keeps the translation hooks registered for established flows.
+	 */
 	if (!handoff)
 		batch << "delete set inet xfw_synproxy handoff_iif\n";
+
+	/* Commit the set, chains and rules together in one nft transaction. */
 	nft(batch.str());
 }
 
 } // anonymous namespace
 
-SynproxyManager::SynproxyManager(BpfMapsManager &maps) : maps_(maps)
+SynproxyManager::SynproxyManager(BpfMapsManager &maps)
+	: maps_(maps)
 {
 	int fd = bpf_obj_get("/sys/fs/bpf/xfw/" MAP_SYNPROXY_STR);
 	if (fd < 0) {
 		verify(errno == ENOENT, "Unable to inspect gateway SYN-proxy map");
 		return;
 	}
+
 	retirement_.emplace(fd);
 	bpf_map_info info{};
 	uint32_t size = sizeof(info);
-	verify(!bpf_obj_get_info_by_fd(fd, &info, &size) && info.type == BPF_MAP_TYPE_ARRAY
-	       && info.key_size == sizeof(uint32_t) && info.value_size == sizeof(uint64_t)
-	       && info.max_entries == 1, "Incompatible gateway SYN-proxy map");
+	verify(!bpf_obj_get_info_by_fd(fd, &info, &size)
+	       && info.type == BPF_MAP_TYPE_ARRAY
+	       && info.key_size == sizeof(uint32_t)
+	       && info.value_size == sizeof(uint64_t)
+	       && info.max_entries == 1,
+	       "Incompatible gateway SYN-proxy map");
+
 	auto lock = lock_lifecycle();
 	recover(prepared());
 }
@@ -360,8 +464,6 @@ SynproxyManager::set_deadline(uint64_t deadline)
 void
 SynproxyManager::recover(const Tree &metadata)
 {
-	verify(!exists(state_dir + "pending.json"),
-	       "Stop the gateway before upgrading an unfinished scoped SYN-proxy update");
 	const uint32_t zero = 0;
 	enabled_ = maps_.synproxy_enabled();
 	verify(!bpf_map_lookup_elem(retirement_->get(), &zero, &deadline_),
@@ -370,7 +472,8 @@ SynproxyManager::recover(const Tree &metadata)
 	if (saved)
 		saved_loose();
 	if (enabled_ || deadline_ > now_ns()) {
-		verify(saved && read_loose() == 0, "SYN-proxy conntrack preparation is missing");
+		verify(saved && read_loose() == 0,
+		       "SYN-proxy conntrack preparation is missing");
 		if (enabled_ && deadline_)
 			set_deadline(0);
 		else if (!enabled_ && deadline_ == UINT64_MAX)
@@ -390,8 +493,11 @@ SynproxyManager::validate(bool enabled, bool evaluation) const
 {
 	verify(!enabled || retirement_, "tcp_synproxy requires gateway deployment");
 	verify(!evaluation || (!enabled && !enabled_ && !deadline_ && !dirty_),
-	       "Disable SYN proxy and finish retirement cleanup before enabling evaluation mode");
-	if (retirement_ && (enabled != enabled_ || dirty_ || (deadline_ && deadline_ <= now_ns()))) {
+	       "Disable SYN proxy and finish retirement cleanup before enabling"
+	       " evaluation mode");
+	if (retirement_ && (enabled != enabled_ || dirty_
+			    || (deadline_ && deadline_ <= now_ns())))
+	{
 		auto lock = lock_lifecycle();
 		prepared();
 	}
@@ -403,17 +509,19 @@ SynproxyManager::set_config(bool enabled)
 	verify(!enabled || retirement_, "tcp_synproxy requires gateway deployment");
 	if (enabled == enabled_ && !dirty_ && (!deadline_ || deadline_ > now_ns()))
 		return;
+
 	auto lock = lock_lifecycle();
 	Tree metadata = prepared();
 	if (dirty_)
 		recover(metadata);
+
 	dirty_ = true;
 	auto rollback = std::experimental::scope_exit([&] {
 		if (dirty_) {
 			try {
 				recover(metadata);
-			} catch (const std::exception &error) {
-				TE_ERR("SYN-proxy recovery pending: {}", error.what());
+			} catch (const std::exception &r) {
+				TE_ERR("SYN-proxy recovery pending: {}", r.what());
 			}
 		}
 	});
@@ -424,17 +532,20 @@ SynproxyManager::set_config(bool enabled)
 		enabled_ = true;
 		if (deadline_)
 			set_deadline(0);
-	} else if (!enabled && enabled_) {
+	}
+	else if (!enabled && enabled_) {
 		/* Cover cookies issued up to publication of the disabled bit. */
 		set_deadline(UINT64_MAX);
 		maps_.set_synproxy_enabled(false);
 		enabled_ = false;
 		set_deadline(now_ns() + XFW_SYNPROXY_GRACE_NS);
 		install_nft(metadata, deadline_);
-	} else if (!enabled && deadline_ && deadline_ <= now_ns()) {
+	}
+	else if (!enabled && deadline_ && deadline_ <= now_ns()) {
 		install_nft(metadata, 0);
 		restore_loose();
 		set_deadline(0);
 	}
+
 	dirty_ = false;
 }

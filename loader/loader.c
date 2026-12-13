@@ -234,7 +234,8 @@ check_synproxy_support(void)
 	vmlinux = btf__load_vmlinux_btf();
 	r = libbpf_get_error(vmlinux);
 	if (r) {
-		fprintf(stderr, "SYN proxy requires vmlinux BTF: %s\n", strerror(-r));
+		fprintf(stderr, "SYN proxy requires vmlinux BTF: %s\n",
+			strerror(-r));
 		return r;
 	}
 	for (i = 0; i < ARRAY_SIZE(functions); i++) {
