@@ -291,12 +291,12 @@ protected:
 
 	private:
 		bool process_attributes() override { return false; }
-		std::pair<bool, std::shared_ptr<LineConsumer>>
-		process_body() override;
+		std::pair<bool, std::shared_ptr<LineConsumer>> process_body() override
+		{
+			throw Except("tcp_synproxy does not accept a rule body");
+		}
 		void commit() override;
 		XfwConf	&conf_;
-		Synproxy rule_;
-		bool body_seen_ = false;
 	};
 
 	class RatelimitSection final: public Section
@@ -630,84 +630,19 @@ read_port(std::string_view lv)
 	return port;
 }
 
-std::pair<bool, std::shared_ptr<LineConsumer>>
-XfwSection::TcpSynproxySection::process_body()
-{
-	body_seen_ = true;
-	auto token = consume_until_delimeters();
-	if (token.empty())
-		return {false, nullptr};
-
-	std::string_view address, tail;
-	if (token.front() == '[') {
-		auto end = token.find(']');
-		if (end == std::string_view::npos)
-			throw Except("Missing ']' in tcp_synproxy selector");
-		address = token.substr(1, end - 1);
-		tail = token.substr(end + 1);
-	} else {
-		auto slash = token.find('/');
-		auto colon = token.find(':');
-		if (colon != token.rfind(':'))
-			colon = std::string_view::npos;
-		auto end = std::min(slash, colon);
-		address = token.substr(0, end);
-		if (end != std::string_view::npos)
-			tail = token.substr(end);
-	}
-	auto ip = convert_ip(address);
-	uint8_t prefix = ip.is_v4() ? 32 : 128;
-	uint16_t port = 0;
-	if (tail.starts_with('/')) {
-		auto end = tail.find(':');
-		auto value = parsing_helpers::parse_as<uint32_t>(
-			tail.substr(1, end == std::string_view::npos ? end : end - 1));
-		if (value > prefix)
-			throw Except("Invalid tcp_synproxy prefix length {}", value);
-		prefix = value;
-		tail = end == std::string_view::npos ? std::string_view{} : tail.substr(end);
-	}
-	if (tail.starts_with(':')) {
-		port = read_port(tail.substr(1));
-		tail = {};
-	}
-	if (!tail.empty())
-		throw Except("Invalid tcp_synproxy selector '{}'", token);
-	if (ip.is_v4()) {
-		Net4 net{};
-		auto bytes = ip.to_v4().to_bytes();
-		std::copy(bytes.begin(), bytes.end(), net.addr_);
-		net.prefix_ = prefix;
-		net.port_ = port;
-		rule_.net4s_.push_back(net);
-	} else {
-		Net6 net{};
-		auto bytes = ip.to_v6().to_bytes();
-		std::copy(bytes.begin(), bytes.end(), net.addr_);
-		net.prefix_ = prefix;
-		net.port_ = port;
-		rule_.net6s_.push_back(net);
-	}
-	if (peek() == ',')
-		consume(1);
-	return {true, shared_from_this()};
-}
-
 void
 XfwSection::TcpSynproxySection::commit()
 {
-	if (!section_alias_.empty() || conf_.synproxy_)
+	using Opt = XfwConf::Opt;
+	if (!section_alias_.empty() || conf_.flags_.test(Opt::TCP_SYNPROXY_ON)
+	    || conf_.flags_.test(Opt::TCP_SYNPROXY_OFF))
 		throw Except("Only one unnamed tcp_synproxy section is allowed");
-	auto operation = edit_processor_->get_result().value_or(
-		EditProcessor::EditType::REPLACE);
-	if (operation == EditProcessor::EditType::ADD)
-		rule_.operation_ = Synproxy::Operation::Add;
-	else if (operation == EditProcessor::EditType::DELETE)
-		rule_.operation_ = Synproxy::Operation::Delete;
-	if (rule_.net4s_.empty() && rule_.net6s_.empty()
-	    && (body_seen_ || operation != EditProcessor::EditType::DELETE))
-		throw Except("tcp_synproxy requires a nonempty destination scope");
-	conf_.synproxy_ = std::move(rule_);
+
+	auto operation = edit_processor_->get_result();
+	if (operation && *operation != EditProcessor::EditType::DELETE)
+		throw Except("Operation '{}' is not allowed with tcp_synproxy",
+			     EditProcessor::to_string(*operation));
+	conf_.flags_.set(operation ? Opt::TCP_SYNPROXY_OFF : Opt::TCP_SYNPROXY_ON);
 }
 
 std::optional<uint16_t>

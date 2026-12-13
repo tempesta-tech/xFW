@@ -11,7 +11,6 @@
 #include "default_index.h"
 #include "supported_protocols.h"
 #include "tcp_control_bits.h"
-#include "tcp_synproxy.h"
 
 #include "bpf_bitset.h"
 #include "action_rules.h"
@@ -36,6 +35,10 @@ typedef struct XfwEvaluationMode {
 typedef struct XfwRulesCfgTcpAuth {
 	bool			enabled;
 } XfwRulesCfgTcpAuth;
+
+typedef struct XfwRulesCfgSynproxy {
+	bool			enabled;
+} XfwRulesCfgSynproxy;
 
 typedef struct XfwRulesCfgDns {
 	bool			enabled;
@@ -66,6 +69,7 @@ typedef struct XfwRulesCfg {
 	XfwRulesCfgTcpAnomaly	tcp_anomaly;
 	XfwRulesCfgTcpAuth	tcp_auth;
 	XfwRulesCfgDns		dns;
+	XfwRulesCfgSynproxy	synproxy;
 	XfwActionRule		tcp_flags[XFW_FLAGS_FILTER_MAX];
 	XfwActionRule		defaults[XFW_DEFAULT_MAX];
 } __attribute__((aligned(8))) XfwRulesCfg;
@@ -100,9 +104,6 @@ typedef struct XfwRlWindow {
  *
  * @amap_*	- active map id, MAP_PRIMARY_IDX or MAP_SECONDARY_IDX
  * @named_rates	- named rate limits configuration
- *
- * @synproxy	- SYN proxy configuration, directly written by user-space.
- *		  Keep the field last.
  */
 typedef struct XfwFilterCfg {
 	XfwRulesCfg		rules;
@@ -115,6 +116,4 @@ typedef struct XfwFilterCfg {
 
 	XfwRlWindow		rl_window;
 	XfwPacketRate		named_rates[XFW_MAX_NAMED_RATELIMITS];
-
-	XfwSynproxyCfg		synproxy;
 } XfwFilterCfg;

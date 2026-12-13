@@ -118,17 +118,6 @@ static const XfwProg *programs[] = {
 	&main_tc,
 };
 
-static const char *const synproxy_maps[] = {
-	SHADOW_MAP_STR(MAP_SYNPROXY_4_BASENAME, MAP_PRIMARY_IDX),
-	SHADOW_MAP_STR(MAP_SYNPROXY_4_BASENAME, MAP_SECONDARY_IDX),
-	SHADOW_MAP_STR(MAP_SYNPROXY_6_BASENAME, MAP_PRIMARY_IDX),
-	SHADOW_MAP_STR(MAP_SYNPROXY_6_BASENAME, MAP_SECONDARY_IDX),
-	SHADOW_MAP_STR(MAP_SYNPROXY_ACK_4_BASENAME, MAP_PRIMARY_IDX),
-	SHADOW_MAP_STR(MAP_SYNPROXY_ACK_4_BASENAME, MAP_SECONDARY_IDX),
-	SHADOW_MAP_STR(MAP_SYNPROXY_ACK_6_BASENAME, MAP_PRIMARY_IDX),
-	SHADOW_MAP_STR(MAP_SYNPROXY_ACK_6_BASENAME, MAP_SECONDARY_IDX),
-};
-
 static const struct {
 	const char	*name;
 	uint8_t		mode;
@@ -682,8 +671,7 @@ load_program(const XfwProg *desc, const char *pin_root,
 	size_t i;
 	int r;
 
-	// TODO AK: this must be on gateway mode.
-	if (desc == &main_xdp && mode->synproxy) {
+	if (desc == &main_xdp && mode->deployment_mode == XFW_MODE_GW) {
 		r = check_synproxy_support();
 		if (r)
 			return r;
@@ -740,12 +728,10 @@ load_program(const XfwProg *desc, const char *pin_root,
 		if (r)
 			goto out;
 	}
-	if (desc == &main_xdp && !mode->synproxy) {
-		for (i = 0; i < ARRAY_SIZE(synproxy_maps); i++) {
-			r = disable_map(obj, synproxy_maps[i]);
-			if (r)
-				goto out;
-		}
+	if (desc == &main_xdp && mode->deployment_mode != XFW_MODE_GW) {
+		r = disable_map(obj, MAP_SYNPROXY_STR);
+		if (r)
+			goto out;
 	}
 
 	/*

@@ -124,13 +124,8 @@ public:
 
 public:
 	void turn_filtration_on();
-	uint64_t synproxy_generation();
-	void stage_synproxy(uint64_t generation,
-			   const XfwConfig::SynproxyFilter &active,
-			   const XfwConfig::SynproxyFilter &retired,
-			   uint64_t retired_until_ns);
-	void publish_synproxy(uint64_t generation);
-	void finish_synproxy(uint64_t generation, uint64_t retired_until_ns);
+	bool synproxy_enabled();
+	void set_synproxy_enabled(bool enabled);
 	
 private:
 	struct SrcRules
@@ -255,7 +250,7 @@ private:
 	scale_rl_to_window(uint64_t rlps) const noexcept;
 
 private:
-	using FilterCfgMap = BpfMmapedArrayMap<XfwFilterCfg, 1>;
+	using FilterCfgMap = BpfSingleElementMap<XfwFilterCfg>;
 
 	/*
 	 * Kernel tick frequency (CONFIG_HZ).

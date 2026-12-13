@@ -93,9 +93,10 @@ synproxy_validate_prepared()
 	   && $(stat -c %a "$synproxy_prepared") == 600 ]] || return 1
 	jq -e --arg boot "$(cat /proc/sys/kernel/random/boot_id)" \
 		--argjson ns "$(stat -Lc %i /proc/self/ns/net)" '
-		.version == 1 and .boot_id == $boot and .netns_inode == $ns and
+		(.version == 2 or (.version == 1 and (.old_loose == 0 or .old_loose == 1))) and
+		.boot_id == $boot and .netns_inode == $ns and
 		(.owner | type == "string" and test("^[0-9a-f]{16,128}$")) and
-		(.active | type == "boolean") and (.old_loose == 0 or .old_loose == 1) and
+		(.active | type == "boolean") and
 		(.ifindexes | type == "array" and length > 0 and
 		 all(.[]; type == "number" and . > 0 and . == floor))
 	' "$synproxy_prepared" >/dev/null
@@ -125,14 +126,14 @@ synproxy_interfaces()
 
 synproxy_write_prepared()
 {
-	local owner="$1" old_loose="$2" interfaces="$3" active="$4" temporary
+	local owner="$1" interfaces="$2" active="$3" temporary
 	temporary=$(mktemp "$synproxy_state_dir/prepared.XXXXXX") || return 1
 	if ! jq -n --arg owner "$owner" --arg boot_id "$(cat /proc/sys/kernel/random/boot_id)" \
 		--argjson netns_inode "$(stat -Lc %i /proc/self/ns/net)" \
-		--argjson ifindexes "$interfaces" --argjson old_loose "$old_loose" \
+		--argjson ifindexes "$interfaces" \
 		--argjson active "$active" \
-		'{version: 1, owner: $owner, boot_id: $boot_id, netns_inode: $netns_inode,
-		  ifindexes: $ifindexes, old_loose: $old_loose, active: $active}' > "$temporary"; then
+		'{version: 2, owner: $owner, boot_id: $boot_id, netns_inode: $netns_inode,
+		  ifindexes: $ifindexes, active: $active}' > "$temporary"; then
 		rm -f "$temporary"
 		return 1
 	fi
@@ -141,8 +142,8 @@ synproxy_write_prepared()
 
 synproxy_prepare()
 {
-	local owner="" old_loose interfaces rc=0 new_table=0 previous=0 table_status
-	local previous_loose previous_interfaces previous_active
+	local owner="" interfaces rc=0 new_table=0 previous=0 table_status
+	local previous_interfaces previous_active
 	synproxy_requirements || return 1
 	modprobe nf_conntrack && modprobe nft_ct && modprobe nft_synproxy || return 1
 	synproxy_lock || return 1
@@ -153,10 +154,15 @@ synproxy_prepare()
 		fi
 		previous=1
 		owner=$(jq -er '.owner' "$synproxy_prepared") || rc=1
-		previous_loose=$(jq -er '.old_loose' "$synproxy_prepared") || rc=1
 		previous_interfaces=$(jq -c '.ifindexes' "$synproxy_prepared") || rc=1
 		previous_active=$(jq -r '.active' "$synproxy_prepared") || rc=1
 		if [[ $rc != 0 ]]; then synproxy_unlock; return 1; fi
+	fi
+	if [[ -e "$synproxy_state_dir/state.json" || -e "$synproxy_state_dir/pending.json" ]] ||
+	   { [[ "$previous" == 1 ]] && jq -e '.active and .version == 1' "$synproxy_prepared" >/dev/null; }; then
+		echo "ERROR: stop the previous gateway before loading a new SYN-proxy datapath" >&2
+		synproxy_unlock
+		return 1
 	fi
 	synproxy_table_exists
 	table_status=$?
@@ -182,14 +188,7 @@ synproxy_prepare()
 	fi
 	[[ "$owner" =~ ^[0-9a-f]{16,128}$ ]] || { synproxy_unlock; return 1; }
 	interfaces=$(synproxy_interfaces) || { synproxy_unlock; return 1; }
-	old_loose=$(cat /proc/sys/net/netfilter/nf_conntrack_tcp_loose) || rc=1
-	if [[ "$previous" == 1 && "$previous_active" == true ]]; then
-		old_loose="$previous_loose"
-	fi
-	[[ "$old_loose" == 0 || "$old_loose" == 1 ]] || rc=1
-	if [[ $rc == 0 ]]; then
-		synproxy_write_prepared "$owner" "$old_loose" "$interfaces" true || rc=1
-	fi
+	synproxy_write_prepared "$owner" "$interfaces" true || rc=1
 	if [[ $rc == 0 && "$new_table" == 1 ]]; then
 		nft -f - <<EOF
 create table inet xfw_synproxy { comment "xfw-synproxy:$owner"; }
@@ -197,23 +196,11 @@ add synproxy inet xfw_synproxy handoff { mss 536; wscale 7; timestamp sack-perm;
 EOF
 		rc=$?
 	fi
-	if [[ $rc == 0 ]]; then
-		sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=0 || rc=1
-	fi
 	if [[ $rc != 0 && -e "$synproxy_prepared" ]]; then
-		if [[ "$previous_active" != true && "$old_loose" == 1
-		   && $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_loose) == 0 ]]; then
-			if ! sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=1; then
-				echo "ERROR: SYN-proxy preparation rollback requires recovery" >&2
-				synproxy_unlock
-				return 1
-			fi
-		fi
 		if [[ "$previous" == 1 ]]; then
-			synproxy_write_prepared "$owner" "$previous_loose" \
-				"$previous_interfaces" "$previous_active" || true
+			synproxy_write_prepared "$owner" "$previous_interfaces" "$previous_active" || true
 		else
-			synproxy_write_prepared "$owner" "$old_loose" "$interfaces" false || true
+			synproxy_write_prepared "$owner" "$interfaces" false || true
 		fi
 	fi
 	synproxy_unlock
@@ -233,31 +220,41 @@ synproxy_release()
 		synproxy_owned_table "$owner" || return 1
 		table=$(nft -j list table inet xfw_synproxy) || return 1
 		jq -e '.nftables | type == "array"' <<< "$table" >/dev/null || return 1
-		if jq -e 'any(.nftables[]; .chain.name? == "ack")' \
-			<<< "$table" >/dev/null; then
-			batch+="flush chain inet xfw_synproxy ack"$'\n'
-		fi
-		for name in scope4 scope6 ports4 ports6 ingress; do
+		for name in ack local_ack; do
+			if jq -e --arg name "$name" 'any(.nftables[]; .chain.name? == $name)' \
+				<<< "$table" >/dev/null; then
+				batch+="flush chain inet xfw_synproxy $name"$'\n'
+				batch+="delete chain inet xfw_synproxy $name"$'\n'
+			fi
+		done
+		# Also release named sets left by the old destination-scoped gateway.
+		for name in handoff_iif scope4 scope6 ports4 ports6 ingress; do
 			if jq -e --arg name "$name" 'any(.nftables[]; .set.name? == $name)' \
 				<<< "$table" >/dev/null; then
-				batch+="flush set inet xfw_synproxy $name"$'\n'
+				batch+="delete set inet xfw_synproxy $name"$'\n'
 			fi
 		done
 	elif [[ "$table_status" != 1 ]]; then
 		return 1
 	fi
 	if [[ -n "$batch" ]]; then nft -f - <<< "$batch" || return 1; fi
-	old_loose=$(jq -er '.old_loose' "$synproxy_prepared") || return 1
 	interfaces=$(jq -c '.ifindexes' "$synproxy_prepared") || return 1
-	[[ "$old_loose" == 0 || "$old_loose" == 1 ]] || return 1
-	if jq -e '.active == true' "$synproxy_prepared" >/dev/null \
-	   && [[ $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_loose) == 0 ]]; then
-		sysctl -q -w "net.netfilter.nf_conntrack_tcp_loose=$old_loose" || rc=1
+	if jq -e '.version == 1' "$synproxy_prepared" >/dev/null; then
+		if jq -e '.active' "$synproxy_prepared" >/dev/null; then
+			old_loose=$(jq -er '.old_loose' "$synproxy_prepared") || return 1
+		fi
+	elif [[ -e "$synproxy_state_dir/state.json" ]]; then
+		old_loose=$(jq -er 'select((.version | tonumber) == 2) |
+			.old_loose | tonumber | select(. == 0 or . == 1)' \
+			"$synproxy_state_dir/state.json") || return 1
+	fi
+	if [[ "$old_loose" == 1 && $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_loose) == 0 ]]; then
+		sysctl -q -w net.netfilter.nf_conntrack_tcp_loose=1 || rc=1
 	fi
 	if [[ $rc == 0 ]]; then
 		rm -f "$synproxy_state_dir/state.json" "$synproxy_state_dir/pending.json" \
 			"$synproxy_state_dir/state.json.tmp" "$synproxy_state_dir/pending.json.tmp" || rc=1
-		synproxy_write_prepared "$owner" "$old_loose" "$interfaces" false || rc=1
+		synproxy_write_prepared "$owner" "$interfaces" false || rc=1
 	fi
 	# Keep the owned table and dormant object: live flows need its core hooks.
 	return "$rc"
@@ -267,7 +264,7 @@ synproxy_status()
 {
 	[[ -e "$synproxy_prepared" ]] || return 0
 	if jq -e '.active == true' "$synproxy_prepared" >/dev/null; then
-		echo -e "SYN proxy:\t\t\tprepared (runtime rules select protection)"
+		echo -e "SYN proxy:\t\t\tgateway ready (tcp_synproxy enables protection)"
 	else
 		echo -e "SYN proxy:\t\t\tdisabled; translation hooks retained"
 	fi

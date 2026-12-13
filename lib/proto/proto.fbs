@@ -48,20 +48,14 @@ enum XFWOpt : byte {
 	TCP_RST_FLAGS_FILTER_OFF	= 8,
 	DNS_FILTER_ON               	= 9,
 	DNS_FILTER_OFF             	= 10,
-	IP_PROTO_FILTER_OFF		=11
+	IP_PROTO_FILTER_OFF		= 11,
+	TCP_SYNPROXY_ON			= 12,
+	TCP_SYNPROXY_OFF		= 13
 }
 
 table Syncookie {
 	passive_timer: uint32;
 	flood_timer: uint32;
-}
-
-enum SynproxyOperation : byte { REPLACE, ADD, DELETE }
-
-table Synproxy {
-	operation: SynproxyOperation = REPLACE;
-	net4s: [Net4];
-	net6s: [Net6];
 }
 
 table TcpAnomaly {
@@ -169,7 +163,6 @@ table XFWCfg {
 	ratelimits: [Ratelimit];
 	defaults: [DefaultAction];
 	tcp_anomaly: TcpAnomaly;
-	synproxy: Synproxy;
 }
 
 // Tempesta FW configuration
@@ -195,14 +188,14 @@ table ReqRecord {
 }
 
 table Request {
-	proto_ver:	uint32 = 0;  // Keep wire default 0; version 1 must be explicit.
+	proto_ver:	uint32 = 0;  // Keep the wire default so peers can detect older requests.
 	records:	[ReqRecord];
 }
 
 root_type Request;
 
 table Response {
-	proto_ver:	uint32 = 0;	// Keep wire default 0; version 1 must be explicit.
+	proto_ver:	uint32 = 0;	// Keep the wire default so peers can detect older responses.
 	code:		uint32;		// Regular http code
 	message:	string;		// Text description of the success/error message
 }

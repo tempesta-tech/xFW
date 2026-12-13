@@ -80,7 +80,7 @@ techniques, observability, and performance evaluation.
 - **Volumetric flood mitigation:** TCP SYN, ACK, RST, FIN, NULL, XMAS, and other
   flag floods; UDP floods; and ICMPv4/ICMPv6 floods.
 - **TCP defenses:** high-performance SYN cookies in host mode, a draft IPv4/IPv6
-  SYN proxy for selected gateway prefixes and ports, SYN/RST rate limiting,
+  gateway-wide IPv4/IPv6 SYN proxy, SYN/RST rate limiting,
   handshake-aware authentication, and configurable anomaly checks.
 - **DNS protection:** protects authoritative and recursive DNS over UDP/53 from
   malformed traffic, reflection, and amplification, including unsolicited or
@@ -260,94 +260,61 @@ same gateway. This draft supports address-preserving routing in the default
 conntrack zone; NAT on protected flows and GRE inner-flow proxying are not
 supported.
 
-Opt in when starting a gateway, using the real interface names:
-
-```json
-{
-    "devices": "ens3 ens4",
-    "devices-mode": "native",
-    "deployment-mode": "gw",
-    "synproxy": true,
-    "dns": false
-}
-```
-
-Opt-in prepares conntrack and nftables but does not activate protection. Push
-[SYN-proxy rules](examples/xfw-synproxy-rules.conf) with explicit destinations:
+Set `"deployment-mode": "gw"` in `xfw.json` and configure the interfaces that
+receive the TCP traffic. Gateway mode prepares Linux SYNPROXY and creates the
+gateway-only BPF map. Protection starts when the manager receives this rule:
 
 ```text
 xfw {
-    tcp_synproxy {
-        192.0.2.0/24:443
-        [2001:db8::]/48:443
-        198.51.100.10
-    }
+    tcp_synproxy;
 
     tcp_anomaly_filter syn_with_payload;
 }
 ```
 
-An address or prefix without a port selects all TCP ports. A single port may
-qualify an address or prefix; port ranges are not supported. Overlapping
-selectors form a union. In an `xfw` configuration sent with `tfw push --patch`, use
-`tcp_synproxy/add { ... }` to add selectors, `tcp_synproxy/del { ... }` to remove
-exact selectors, or `tcp_synproxy/del;` to stop new challenges. Deleting a child
-selector does not exclude it from an encompassing prefix. A full configuration
-that omits `tcp_synproxy` also disables it.
+The rule applies to every IPv4 and IPv6 TCP destination and port on those
+interfaces, including services on the gateway itself. Source ALLOW, BLOCK and
+rate-limit rules keep their existing precedence. SYNs carrying TCP payload
+are unsupported. The rule is available only in gateway mode and conflicts
+with evaluation mode. See the [gateway rules example](examples/xfw-synproxy-rules.conf).
 
-Source rules have the same position as for host SYN cookies: explicit source
-ALLOW bypasses the challenge, while blocks and rate limits retain their normal
-behavior. SYN proxy cannot be enabled in host, scrubbing or evaluation mode.
-Existing host `tcp_syncookies` configuration is unchanged.
+Use `tcp_synproxy/del;` in a patch update to stop issuing challenges. Omitting
+the rule from a full configuration also disables it. Omitting it from a patch
+preserves the current setting. Outstanding cookie ACKs have a 120-second
+grace period. The nftables handoff expires automatically. The next
+configuration update or manager restart removes the dormant rules and
+restores the owned conntrack setting. Finish cleanup before enabling
+evaluation mode.
 
 SYN proxy and SYN cookies aren't compatible with TCP SYN carrying data, so it's
 recommended to add `tcp_anomaly_filter syn_with_payload` rule (as in the example
 above) with synproxy or syncookies.
 
-To enter evaluation mode, disable SYN proxy first. After the 120-second
-retirement grace, push `tcp_synproxy/del;` again to remove the retired nft scope.
-Evaluation is rejected while active, retired or unfinished SYN-proxy updates
-remain, because those rules can still modify or drop traffic.
+Gateway preparation requires nftables, IPv6, conntrack, SYNPROXY and BTF for
+the conntrack kfuncs (including module BTF for modular conntrack). Include
+VLAN interfaces before preparation. Re-prepare the gateway after topology
+changes. Enabling the rule sets `net.netfilter.nf_conntrack_tcp_loose=0`
+for the network namespace. Connections established before activation may need
+to reconnect. A gateway started with the rule off retains its conntrack setting.
 
-Preparation requires `nftables`, conntrack, SYNPROXY, IPv6 and conntrack BTF
-kfunc support, including module BTF when conntrack is modular. It sets
-`net.netfilter.nf_conntrack_tcp_loose=0` for the network namespace, which can
-affect other forwarded traffic. Connections established before preparation may
-need to reconnect. Include VLAN interfaces before preparation; topology changes
-require re-preparing the gateway.
+The nftables handoff runs at priority `10` in both INPUT and FORWARD. Apply
+local-service and forwarding ACLs before those hooks. A cookie ACK has
+conntrack state `INVALID`. The ACLs must permit it for authorized services
+before a general INVALID drop. SYNPROXY consumes the ACK and sends the
+server-side SYN through OUTPUT. Later rules in INPUT or FORWARD cannot enforce
+admission for that handshake.
 
-The owned nftables handoff runs at FORWARD priority `10`, after conventional
-priority-zero filters. Any existing forwarding ACLs must run before this handoff
-and authorize the protected destination for cookie ACKs, whose conntrack state
-is `INVALID`. Only after those access checks should such ACKs be allowed past an
-ordinary INVALID drop rule. Leaving an unconditional INVALID drop in place
-prevents new proxied connections. SYNPROXY consumes the ACK and sends the backend
-SYN through OUTPUT, so later FORWARD rules cannot enforce connection admission.
-The earlier draft's priority `-10` is migrated atomically on a manager update or
-restart; the named object remains in place for established-flow translation.
+Closing tuples follow normal conntrack retention. The manager recovers the
+runtime state on restart. A full stop verifies detachment on the recorded
+interface indexes, restores the owned conntrack setting and retains the
+dormant nftables translation object for established connections. If a
+configured interface was renamed while XDP is still attached, restore its
+current name to the configuration and retry the stop.
 
-Runtime disable keeps outstanding cookie handoff for at least 120 seconds and
-allows established connections to drain. Closing tuples follow Linux conntrack
-retention before reuse. Manager restart preserves and reconciles SYN-proxy state.
-Full datapath reload requires the normal policy push again. Full stop restores
-the saved conntrack setting when still owned, preserves conntrack entries, and
-retains a dormant owned nftables object needed for live TCP timestamp translation.
-Detaching XDP ends SYN protection. CLI, client library and daemon must be upgraded
-together because this feature uses RPC protocol version 1.
-
-Stopping verifies the saved interface indexes as well as the current configured
-names before removing maps and handoff rules. If an original interface was
-renamed or removed from the configuration and still has XDP attached, stop
-retains SYN-proxy state and reports failure. Restore its current name to the
-configuration before retrying stop.
-
-The selector uses shadow LPM tries for active targets and the active/retired ACK
-union. Generation, retirement deadline and address-family/port flags live in the
-main configuration map. A stable lookup needs at most two trie probes, skips
-absent selector classes, and retries once if the generation changes. This map
-layout requires a full datapath reload when upgrading from the earlier draft;
-restarting only the manager is insufficient. Host SYN-cookie configuration is
-unchanged.
+When upgrading from the prefix-based draft, use its `xfwctl --stop`, upgrade
+the CLI, client library and daemon together, then reload the datapath and
+push the new rules. The RPC protocol is version 2. Existing prefix rules
+require an explicit decision to enable gateway-wide protection.
 
 The draft has build-only validation; verifier acceptance, functional behavior
 and PPS/CPS remain untested. Spoofed SYNs and invalid cookie ACKs stop in XDP;

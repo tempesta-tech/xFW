@@ -160,11 +160,9 @@ read_config()
 			.["deployment-mode"] == "gw" or
 			.["deployment-mode"] == "scrubbing"
 		else true end) and
-		(if has("dns") then (.dns | type) == "boolean" else true end) and
-		(if has("synproxy") then (.synproxy | type) == "boolean" else true end) and
-		(if .synproxy == true then .["deployment-mode"] == "gw" else true end)
+		(if has("dns") then (.dns | type) == "boolean" else true end)
 	' "$cfg_file" >/dev/null; then
-		error "Invalid JSON or deployment-mode/dns/synproxy setting in $cfg_file"
+		error "Invalid JSON or deployment-mode/dns setting in $cfg_file"
 	fi
 
 	echo "Loading configuration from $cfg_file..."
@@ -185,10 +183,6 @@ read_config()
 	bpf_load_mode="$deployment_mode"
 	if [[ "$dns" == true ]]; then
 		bpf_load_mode+=",dns"
-	fi
-	if [[ "${cfg[synproxy]:-false}" == true ]]; then
-		declare -F synproxy_prepare >/dev/null || error "SYN-proxy lifecycle helper is missing"
-		bpf_load_mode+=",synproxy"
 	fi
 
 	if [[ -v "cfg[verbose]" ]]; then
@@ -224,7 +218,6 @@ read_config()
 	echo "               -devices-mode $devmode"
 	echo "               -deployment-mode $deployment_mode"
 	echo "               -dns $dns"
-	echo "               -synproxy ${cfg[synproxy]:-false}"
 	echo "               -mgr-args $mgr_args (log path $mgr_log, pidfile $pid_file)"
 	echo "               -verbose $([ $v -eq 1 ] && echo "true" || echo "false")"
 	echo "               -event-logging $event_logging_status"
@@ -493,7 +486,8 @@ load_bpf()
 		fi
 	done
 
-	if [[ "${cfg[synproxy]:-false}" == true ]]; then
+	if [[ "${cfg[deployment-mode]:-host}" == gw ]]; then
+		declare -F synproxy_prepare >/dev/null || error "SYN-proxy lifecycle helper is missing"
 		# A surviving manager must reopen the maps created by this load.
 		stop_mgr
 		if pgrep -x "$mgr_name" >/dev/null; then
@@ -519,7 +513,7 @@ load_bpf()
 	fi
 
 	update_status $devmode
-	if [[ "${cfg[synproxy]:-false}" == true ]]; then
+	if [[ "${cfg[deployment-mode]:-host}" == gw ]]; then
 		trap - EXIT
 	fi
 }
@@ -820,8 +814,13 @@ check_requirements()
 	fi
 	if [[ -r "${cfg_file_override:-$cfg_file}" ]]; then
 		read_config
-		if [[ "${cfg[synproxy]:-false}" == true ]]; then
-			synproxy_requirements || all_ok=0
+		if [[ "${cfg[deployment-mode]:-host}" == gw ]]; then
+			if declare -F synproxy_requirements >/dev/null; then
+				synproxy_requirements || all_ok=0
+			else
+				echo "ERROR: SYN-proxy lifecycle helper is missing" >&2
+				all_ok=0
+			fi
 		fi
 	fi
 
