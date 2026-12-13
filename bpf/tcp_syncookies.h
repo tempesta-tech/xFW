@@ -280,10 +280,13 @@ tcp_syncookies_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 		return XFW_CTX_CONTINUE;
 
 	int r = tcp_cookie_check(ctx, th);
-
+	if (r) {
+		count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
+		return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
+					     "Invalid cookie, retcode=%d", r);
+	}
 	count_traffic_stat(ctx, XFW_SYNCOOKIE_RECEIVED);
-
-	return r;
+	return XFW_CTX_CONTINUE;
 }
 
 #undef BANNER

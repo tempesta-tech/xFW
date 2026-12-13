@@ -26,109 +26,40 @@
 #include "tcp_auth.h"
 #include "tcp_common.h"
 
-SHADOW_MAP(MAP_SYNPROXY_4_BASENAME, BPF_MAP_TYPE_LPM_TRIE,
-	   XFW_SYNPROXY_MAX_TARGETS, XfwSynproxyKey4, uint8_t, BPF_F_NO_PREALLOC);
-SHADOW_MAP(MAP_SYNPROXY_6_BASENAME, BPF_MAP_TYPE_LPM_TRIE,
-	   XFW_SYNPROXY_MAX_TARGETS, XfwSynproxyKey6, uint8_t, BPF_F_NO_PREALLOC);
-/* ACK selectors contain the union of active and retired targets. */
-SHADOW_MAP(MAP_SYNPROXY_ACK_4_BASENAME, BPF_MAP_TYPE_LPM_TRIE,
-	   XFW_SYNPROXY_MAX_ACK, XfwSynproxyKey4, uint8_t, BPF_F_NO_PREALLOC);
-SHADOW_MAP(MAP_SYNPROXY_ACK_6_BASENAME, BPF_MAP_TYPE_LPM_TRIE,
-	   XFW_SYNPROXY_MAX_ACK, XfwSynproxyKey6, uint8_t, BPF_F_NO_PREALLOC);
-
-enum XfwSynproxyScope {
-	XFW_SYNPROXY_SCOPE_ERROR = -1,
-	XFW_SYNPROXY_SCOPE_NONE,
-	XFW_SYNPROXY_SCOPE_MATCH,
-};
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, uint32_t);
+	__type(value, uint64_t);
+	__uint(max_entries, 1);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} MAP_SYNPROXY_REF SEC(".maps");
 
 static __always_inline bool
 tcp_synproxy_enabled(const XfwGlobalCtx *ctx)
 {
-	return deployment_mode == XFW_MODE_GW
-	       && ctx->cfg->rules.synproxy.enabled;
+	return deployment_mode == XFW_MODE_GW && ctx->cfg->rules.synproxy.enabled;
 }
 
-/*
- * TODO AK: revert the IP/prefixes configuration -
- * we need to achieve this with profiles
+/**
+ * Disabling SYN proxy stops new SYN challenges immediately. A client may
+ * still be completing a handshake for a cookie issued before disable, so
+ * keep checking ACKs until the gateway's cookie grace period expires.
  */
-static __always_inline enum XfwSynproxyScope
-tcp_synproxy_scope_lookup(const XfwGlobalCtx *ctx, const struct tcphdr *th,
-			 uint32_t slot)
+static __always_inline bool
+tcp_synproxy_ack_enabled(const XfwGlobalCtx *ctx)
 {
-	const XfwSynproxyMeta *meta = &ctx->cfg->synproxy.slots[slot];
-	const uint64_t deadline = READ_ONCE(meta->retired_until_ns);
-	const bool ack = deadline && th->ack && !th->syn && !th->fin && !th->rst
-			 && bpf_ktime_get_ns() <= deadline;
-	const uint32_t flags = ack ? READ_ONCE(meta->ack_flags)
-				   : READ_ONCE(meta->active_flags);
+	if (deployment_mode != XFW_MODE_GW)
+		return false;
+	if (ctx->cfg->rules.synproxy.enabled)
+		return true;
 
-	if (ctx->ipver == bpf_htons(ETH_P_IP)) {
-		if (!(flags & (XFW_SYNPROXY_IP4_ALL | XFW_SYNPROXY_IP4_PORT)))
-			return XFW_SYNPROXY_SCOPE_NONE;
-		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      XFW_SYNPROXY_SCOPE_ERROR);
-		XfwSynproxyKey4 key = {
-			.prefixlen = XFW_SYNPROXY_PORT_BITS + 32,
-			.addr = iph->daddr,
-		};
-		void *map = ack
-			? SELECT_SHADOW_MAP(MAP_SYNPROXY_ACK_4_BASENAME, slot)
-			: SELECT_SHADOW_MAP(MAP_SYNPROXY_4_BASENAME, slot);
-		if (flags & XFW_SYNPROXY_IP4_ALL) {
-			if (bpf_map_lookup_elem(map, &key))
-				return XFW_SYNPROXY_SCOPE_MATCH;
-		}
-		if (flags & XFW_SYNPROXY_IP4_PORT) {
-			key.port = th->dest;
-			if (bpf_map_lookup_elem(map, &key))
-				return XFW_SYNPROXY_SCOPE_MATCH;
-		}
-	} else {
-		if (!(flags & (XFW_SYNPROXY_IP6_ALL | XFW_SYNPROXY_IP6_PORT)))
-			return XFW_SYNPROXY_SCOPE_NONE;
-		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
-		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
-				      XFW_SYNPROXY_SCOPE_ERROR);
-		XfwSynproxyKey6 key = {
-			.prefixlen = XFW_SYNPROXY_PORT_BITS + 128,
-		};
-		xfw_ipv6_addr_cpy(key.addr, &iph->daddr);
-		void *map = ack
-			? SELECT_SHADOW_MAP(MAP_SYNPROXY_ACK_6_BASENAME, slot)
-			: SELECT_SHADOW_MAP(MAP_SYNPROXY_6_BASENAME, slot);
-		if (flags & XFW_SYNPROXY_IP6_ALL) {
-			if (bpf_map_lookup_elem(map, &key))
-				return XFW_SYNPROXY_SCOPE_MATCH;
-		}
-		if (flags & XFW_SYNPROXY_IP6_PORT) {
-			key.port = th->dest;
-			if (bpf_map_lookup_elem(map, &key))
-				return XFW_SYNPROXY_SCOPE_MATCH;
-		}
-	}
-	return XFW_SYNPROXY_SCOPE_NONE;
-}
+	const uint32_t zero = 0;
+	const uint64_t *retired = bpf_map_lookup_elem(&MAP_SYNPROXY_REF, &zero);
+	if (!retired)
+		return false;
+	uint64_t deadline = READ_ONCE(*retired);
 
-static __always_inline enum XfwSynproxyScope
-tcp_synproxy_scope_match(const XfwGlobalCtx *ctx, const struct tcphdr *th)
-{
-	const uint64_t *published = &ctx->cfg->synproxy.generation;
-
-	/* A second publication may already be rewriting the earlier slot. */
-#pragma unroll
-	for (int i = 0; i < 2; i++) {
-		uint64_t generation = READ_ONCE(*published);
-		enum XfwSynproxyScope match =
-			tcp_synproxy_scope_lookup(ctx, th, generation & 1);
-		barrier();
-		if (generation == READ_ONCE(*published))
-			return match;
-	}
-	/* Never interpret a mixed-generation miss as an unprotected endpoint. */
-	return XFW_SYNPROXY_SCOPE_ERROR;
+	return deadline && bpf_ktime_get_ns() <= deadline;
 }
 
 /* Keep the original twelve-byte ABI usable with modular conntrack. */
@@ -176,6 +107,9 @@ tcp_synproxy_conn_lookup(const XfwGlobalCtx *ctx, const struct tcphdr *th)
 	struct bpf_sock_tuple tuple = {0};
 	uint32_t tuple_len;
 
+	if (unlikely(!th->source || !th->dest))
+		return -EINVAL;
+
 	VERIFY_TRUE_OR_RETURN(bpf_ksym_exists(bpf_xdp_ct_lookup)
 			      && bpf_ksym_exists(bpf_ct_release)
 			      && bpf_core_type_exists(struct nf_conn___xfw),
@@ -204,14 +138,12 @@ tcp_synproxy_conn_lookup(const XfwGlobalCtx *ctx, const struct tcphdr *th)
 
 	struct nf_conn *ct = bpf_xdp_ct_lookup(ctx->ctx, &tuple, tuple_len,
 					       &opts, sizeof(opts));
-	if (!ct) {
-		VERIFY_TRUE_OR_RETURN(opts.error == -ENOENT, -ENOENT);
-		return -ENOENT;
-	}
+	if (!ct)
+		return opts.error < 0 ? opts.error : -EINVAL;
 
 	const struct nf_conn___xfw *view = (const void *)ct;
 	unsigned long status = READ_ONCE(view->status);
-	uint8_t state = (status & XFW_CT_CONFIRMED)
+	int state = (status & XFW_CT_CONFIRMED)
 			? READ_ONCE(view->proto.tcp.state)
 			: -ENOENT;
 	bpf_ct_release(ct);
@@ -283,92 +215,39 @@ tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 	return bpf_tcp_raw_gen_syncookie_ipv6(iph, &c.th, tcp_len);
 }
 
-/*
- * Keep learned state current while TCP auth is disabled.
- *
- * When enabled, the ordinary ingress filter checks trust before applying
- * FIN or RST.
- */
-static __always_inline void
-tcp_synproxy_auth_close(const XfwGlobalCtx *ctx, const struct tcphdr *th,
-			const XfwSockAddr *addr)
-{
-	if (ctx->cfg->rules.tcp_auth.enabled)
-		return;
-
-	if (th->rst) {
-		tcp_auth_conn_delete(addr);
-	}
-	else if (th->fin) {
-		XfwTcpConnState *conn = tcp_auth_conn_lookup(addr);
-		if (conn)
-			tcp_auth_conn_set_fin_time(conn, ctx->ts_jiff);
-	}
-}
-
 static __always_inline int
-tcp_synproxy_ack_filter(XfwGlobalCtx *ctx, struct tcphdr *th,
+tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th,
 			const XfwSockAddr *addr)
 {
-	XfwSynproxyScope scope = tcp_synproxy_scope_match(ctx, th);
-	if (scope == XFW_SYNPROXY_SCOPE_ERROR)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
-	if (scope == XFW_SYNPROXY_SCOPE_NONE) {
-		return XFW_CTX_PASS;
-
 	int r = tcp_synproxy_conn_lookup(ctx, th);
-	if (r < 0 && r != -ENOENT)
+	if (r >= 0)
+		return tcp_auth_conn_ingress_filter(ctx, addr,
+						    TCP_AUTH_EVENT_NORMAL);
+	if (r != -ENOENT || tcp_segment_len(ctx, th) < 0)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
 
-	if (r >= 0) {
-		/* Netfilter CT confirmed flow. */
-		tcp_synproxy_auth_close(ctx, th, addr);
-		return XFW_CTX_CONTINUE;
-	}
-
-	/* Not flow found in Netfilter CT. */
-	int r = tcp_cookie_check(ctx, th);
+	r = tcp_cookie_check(ctx, th);
+	if (r)
+		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED,
+					 "Invalid cookie, retcode=%d", r);
 
 	count_traffic_stat(ctx, XFW_SYNPROXY_RECEIVED);
-	if (r == XFW_CTX_CONTINUE)
-		tcp_auth_conn_add(addr);
+	tcp_auth_conn_add(addr);
 
-	return r;
+	return XFW_CTX_CONTINUE;
 }
 
 static __always_inline int
-tcp_synproxy_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th,
-			const XfwSockAddr *addr)
+tcp_synproxy_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 {
-	XfwSynproxyScope scope = tcp_synproxy_scope_match(ctx, th);
-	if (scope == XFW_SYNPROXY_SCOPE_ERROR)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
-	if (scope == XFW_SYNPROXY_SCOPE_NONE) {
-		return XFW_CTX_PASS;
-
 	int r = tcp_synproxy_conn_lookup(ctx, th);
-	if (r < 0 && r != -ENOENT)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
-
-	if (r >= 0) {
-		/* Netfilter CT confirmed flow. */
-		tcp_synproxy_auth_close(ctx, th, addr);
-		return XFW_CTX_CONTINUE;
-	}
-
-	/* Not flow found in Netfilter CT. */
 	if (r >= XFW_CT_FIN_WAIT && r <= XFW_CT_CLOSE)
-		/*
-		 * Drop the new SYN if its tuple still has a confirmed CT
-		 * entry in FIN_WAIT through CLOSE.
-		 * Let the old flow finish teardown.
-		 */
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED,
 					 "TCP SYN on closing connection");
-
-	if (unlikely(tcp_segment_len(ctx, th) < 0))
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED,
-					 "bad IP/TCP length in SYN");
+	if (r >= 0)
+		return XFW_CTX_CONTINUE;
+	if (r != -ENOENT || tcp_segment_len(ctx, th) != th->doff * 4)
+		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
 
 	XfwTCPOpts opts = {0};
 	int64_t cookie = tcp_synproxy_gen_cookie(ctx, th, &opts);

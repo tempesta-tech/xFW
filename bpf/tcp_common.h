@@ -329,34 +329,21 @@ tcp_cookie_make_synack(XfwGlobalCtx *ctx, struct tcphdr *th, uint32_t cookie,
  * https://groups.google.com/g/clang-built-linux/c/Ehb-mZnip-E/m/nRWGW24PBAAJ
  */
 static __always_inline int
-tcp_cookie_check(XfwGlobalCtx *ctx, struct tcphdr *th)
+tcp_cookie_check(const XfwGlobalCtx *ctx, struct tcphdr *th)
 {
-	if (ctx->ipver == bpf_ntohs(ETH_P_IP)) {
+	if (ctx->ipver == bpf_htons(ETH_P_IP)) {
 		struct iphdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct iphdr);
-		/* This check is just to satisfy the verifier. */
-		XFW_ASSERT((void *)(iph + 1) <= ctx->hdr_cur.end);
-
-		int r = bpf_tcp_raw_check_syncookie_ipv4(iph4, th);
-		if (r < 0) {
-			count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
-			return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
-				"IPv4 ACK with invalid cookie, retcode=%d.", r);
-		}
+		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
+				      -EINVAL);
+		return bpf_tcp_raw_check_syncookie_ipv4(iph, th);
 	}
-	else if (ctx->ipver == bpf_ntohs(ETH_P_IPV6)) {
+	if (ctx->ipver == bpf_htons(ETH_P_IPV6)) {
 		struct ipv6hdr *iph = XFW_PKT_PTR(ctx, ctx->ip_off, struct ipv6hdr);
-		/* This check is just to satisfy the verifier. */
-		XFW_ASSERT((void *)(iph + 1) <= ctx->hdr_cur.end);
-
-		int r = bpf_tcp_raw_check_syncookie_ipv6(iph, th);
-		if (r < 0) {
-			count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
-			return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
-				"IPv6 ACK with invalid cookie, retcode=%d.", r);
-		}
+		VERIFY_TRUE_OR_RETURN((void *)(iph + 1) <= ctx->hdr_cur.end,
+				      -EINVAL);
+		return bpf_tcp_raw_check_syncookie_ipv6(iph, th);
 	}
-
-	return XFW_CTX_CONTINUE;
+	return -EINVAL;
 }
 
 /*
