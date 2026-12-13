@@ -10,8 +10,8 @@
 #include <optional>
 
 #include "configuration.hh"
-#include "geoip.hh"
 #include "maps_manager.hh"
+#include "geoip.hh"
 #include "tcp_synproxy.hh"
 
 class Xfw : private boost::noncopyable
@@ -28,7 +28,7 @@ public:
 	{
 		return config_;
 	}
-	const XfwConfig::SynproxyFilter &get_synproxy_config() const noexcept
+	bool get_synproxy_config() const noexcept
 	{
 		return synproxy_.config();
 	}

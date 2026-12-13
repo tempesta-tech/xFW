@@ -104,13 +104,6 @@ struct Net6 {
 	uint8_t		prefix_ = 128;
 };
 
-struct Synproxy {
-	enum class Operation : uint8_t { Replace, Add, Delete };
-	Operation		operation_ = Operation::Replace;
-	std::vector<Net4>	net4s_;
-	std::vector<Net6>	net6s_;
-};
-
 struct NetCode {
 	uint16_t		port_ = 0;
 	union {
@@ -316,6 +309,8 @@ public:
 		DNS_FILTER_ON			= 10,
 		DNS_FILTER_OFF			= 11,
 		IP_PROTO_FILTER_OFF		= 12,
+		TCP_SYNPROXY_ON			= 13,
+		TCP_SYNPROXY_OFF		= 14,
 		_MAX_BIT
 	};
 
@@ -323,7 +318,6 @@ public:
 	std::optional<IpProtoRule>	ip_proto_;
 	std::optional<Syncookie>	syncookie_;
 	std::optional<TcpSynDrop>	tcp_syn_drop_;
-	std::optional<Synproxy>		synproxy_;
 	std::vector<NetRule>		net_rules_;
 	std::vector<TcpFlags>		tcp_flags_;
 	std::vector<Ratelimit>		ratelimits_;

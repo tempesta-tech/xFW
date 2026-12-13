@@ -504,36 +504,6 @@ __tcp_rcv_ack_syncookie(const XfwGlobalCtx *ctx, struct tcphdr *th,
 }
 
 /**
- * SYN proxy uses SYN cookies for SYN segments authentication.
- * While SYN cookies aren't executed if the local host is not in flood mode,
- * SYN proxy must always be fully executed.
- *
- * Thus, logic of this function is similar, but simpler, to
- * __tcp_rcv_ack_syncookie().
- */
-static __always_inline int
-__tcp_rcv_ack_synproxy(const XfwGlobalCtx *ctx, struct tcphdr *th,
-		       const XfwSockAddr *addr)
-{
-	/*
-	 * Do not check SYN cookie if the ACK belongs to a known flow,
-	 * i.e. this is a data ACK, not handshake completing ACK.
-	 */
-	if (tcp_auth_has_conn_trusted(ctx, addr))
-		return XFW_CTX_CONTINUE;
-
-	CHAIN(tcp_synproxy_ack_filter, ctx, th, addr);
-
-	/*
-	 * SYN proxy passed the handshake completing ACK, now track the flow as
-	 * known.
-	 */
-	tcp_auth_conn_add(addr);
-
-	return XFW_CTX_CONTINUE;
-}
-
-/**
  * Filter ingress TCP ACK segments.
  * These may be regular ACKs or ACKs finishing TCP handshake.
  */
@@ -544,8 +514,8 @@ tcp_rcv_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th,
 	if (tcp_syncookie_enabled(ctx))
 		return __tcp_rcv_ack_syncookie(ctx, th, addr);
 
-	if (tcp_synproxy_enabled(ctx))
-		return __tcp_rcv_ack_synproxy(ctx, th);
+	if (tcp_synproxy_ack_enabled(ctx))
+		return tcp_synproxy_ack_filter(ctx, th, addr);
 
 	/*
 	 * Scrubber mode and/or no specific filtering for ACK segments
