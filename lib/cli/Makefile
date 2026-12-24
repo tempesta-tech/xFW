@@ -30,6 +30,7 @@ install:
 	install -m 755 $(BUILD_LIBDIR)/libtfwcli.so $(LIBDIR)
 
 -include $(DEPS)
+include ../../scripts/clang-tidy.mk
 
 test:
 

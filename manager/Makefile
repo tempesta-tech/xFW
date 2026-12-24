@@ -38,6 +38,7 @@ install:
 	install -m 755 $(BUILD_SBINDIR)/tfw_mgr $(SBINDIR)
 
 -include $(DEPS)
+include ../scripts/clang-tidy.mk
 
 test:
 

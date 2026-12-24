@@ -16,7 +16,7 @@
 std::string get_server_address(const boost::program_options::variables_map &vm)
 {
 	//Address validation with boost::asio. Throw on error.
-	(void) boost::asio::ip::address::from_string(vm["server"].as<std::string>());
+	(void)boost::asio::ip::make_address(vm["server"].as<std::string>());
 
 	return vm["server"].as<std::string>() + ":"
 		+ std::to_string(vm["port"].as<uint16_t>());

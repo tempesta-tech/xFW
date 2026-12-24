@@ -29,6 +29,7 @@ install:
 	install -m 755 $(BUILD_BINDIR)/tfw $(BINDIR)
 
 -include $(DEPS)
+include ../scripts/clang-tidy.mk
 
 test:
 

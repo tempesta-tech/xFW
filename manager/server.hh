@@ -35,7 +35,7 @@ public:
 	void stop();
 
 private:
-	void grpc_thread_function(std::stop_token stoken);
+	void grpc_thread_function(const std::stop_token &stoken);
 	void grpc_start();
 	void grpc_stop();
 	void http_start();

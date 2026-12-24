@@ -42,6 +42,7 @@ clean: FORCE
 install:
 
 -include $(DEPS)
+include ../../scripts/clang-tidy.mk
 
 test:
 	@echo $(BUILD_DIR)

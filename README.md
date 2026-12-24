@@ -158,12 +158,12 @@ repository also contains the [TRex workload sources](t/trex/).
 
 ### Requirements
 
-- Ubuntu Server 24.04.3 LTS or later
+- Ubuntu Server 26.04.1 LTS or later
 - Linux kernel 6.8 or later with BPF syscall and event support, BTF, BPF JIT,
   eBPF JIT, and SYN cookies enabled
 - A network driver with native XDP support for best performance, or SKB/generic
   mode for compatibility
-- Clang 19 for a source build
+- Clang 19 or higher and the matching `clang-tidy` for a source build
 - amd64/x86-64; the documented BPF build currently uses x86-64 system headers
 
 ClickHouse 21.1 or later is optional and is needed only for security-event
@@ -172,18 +172,19 @@ for the complete kernel requirement list.
 
 ### Build from source
 
-Install the build and runtime dependencies on Ubuntu 24.04:
+Install the build and runtime dependencies on Ubuntu.
 
 ```bash
 sudo apt update
-sudo apt install -y git curl cmake make g++ pkgconf jq bc ethtool xdp-tools \
-    clang-19 clang-tools-19 clang-tidy-19 clang-format-19 \
+sudo apt install -y git curl cmake make clang clang-tidy g++ pkgconf jq bc ethtool xdp-tools \
     libboost-all-dev flatbuffers-compiler libflatbuffers-dev \
     libprotobuf-dev libgrpc++-dev libfmt-dev libspdlog-dev \
     libmaxminddb-dev libbpf-dev libbpf-tools libgtest-dev \
     libbenchmark-dev linux-tools-common \
     linux-tools-generic linux-cloud-tools-generic
 ```
+
+The build uses `clang`, `clang++`, and `clang-tidy` from `PATH`.
 
 Clone the public repositories, build an optimized binary, and install it under
 `/opt/tempesta`:
@@ -376,6 +377,11 @@ to enable ClickHouse event logging and interpret counters and drop reasons.
 | Test setup and raw benchmark output | [Performance](https://tempesta-tech.com/tempesta-escudo/knowledge-base/Performance/) and [repository notes](doc/perf.md) |
 
 ## Development
+
+Each build runs `clang-tidy` on the xFW C and C++ sources it builds, including
+the BPF programs. An incremental build rechecks those sources even when their
+objects are up to date. Warnings from checks enabled in [.clang-tidy](.clang-tidy)
+fail the build.
 
 After a successful build, run the repository's unit test targets with:
 

@@ -51,6 +51,10 @@ install:
 
 -include $(DEPS)
 
+TIDY_OBJ_DIR := $(OUTPUT_DIR)
+TIDY_DEPS := $(FLATBUFFERS_HEADERS)
+include ../../scripts/clang-tidy.mk
+
 test:
 
 FORCE:

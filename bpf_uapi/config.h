@@ -76,7 +76,7 @@ typedef struct XfwRulesCfg {
 	XfwRulesCfgSyncookie	syncookie;
 	XfwRulesCfgTcpSynDrop	tcp_syn_drop;
 	XfwRulesCfgTcpAnomaly	tcp_anomaly;
-	XfwRulesCfgTcpAuth	tcp_flow;
+	XfwRulesCfgTcpFlow	tcp_flow;
 	XfwRulesCfgDns		dns;
 	XfwRulesCfgSynproxy	synproxy;
 	XfwActionRule		tcp_flags[XFW_FLAGS_FILTER_MAX];
