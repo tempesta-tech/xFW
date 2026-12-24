@@ -8,8 +8,7 @@
 #include <string_view>
 
 #include "error.hh"
-
-#include <spdlog/spdlog.h>
+#include "spdlog.hh"
 #include "spdlog/sinks/basic_file_sink.h"
 
 // Logging definitions in case we migrate to another logger.
@@ -21,7 +20,7 @@
 namespace te {
 
 inline void
-log_init(const std::string log_path)
+log_init(const std::string &log_path)
 try {
 	auto logger = spdlog::basic_logger_mt("basic_logger", log_path);
 	logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] (%s:%#) %v");

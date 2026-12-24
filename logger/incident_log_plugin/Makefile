@@ -55,6 +55,9 @@ install:
 
 -include $(DEPS)
 
+TIDY_DEPS := $(OBJ_DIR)/$(CLICKHOUSE_LIB)
+include ../../scripts/clang-tidy.mk
+
 test:
 
 FORCE :

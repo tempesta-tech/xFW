@@ -48,8 +48,10 @@ tcl_error_str()
 void
 tcl_prog_conf_init(TlProgConf *conf)
 {
-	memset(conf, 0, sizeof(*conf));
-
+	conf->tfw_conf = nullptr;
+	conf->tfw_conf_len = 0;
+	conf->tl_prog_txt = nullptr;
+	conf->tl_prog_txt_len = 0;
 	conf->prvt = new TlProgPrvt;
 }
 

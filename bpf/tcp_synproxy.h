@@ -23,8 +23,8 @@
 
 #include "../bpf_uapi/tcp_synproxy.h"
 
-#include "tcp_auth.h"
 #include "tcp_common.h"
+#include "tcp_flow_filter.h"
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -216,13 +216,11 @@ tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 }
 
 static __always_inline int
-tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th,
-			const XfwSockAddr *addr)
+tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 {
 	int r = tcp_synproxy_conn_lookup(ctx, th);
 	if (r >= 0)
-		return tcp_auth_conn_ingress_filter(ctx, addr,
-						    TCP_AUTH_EVENT_NORMAL);
+		return tcp_flow_conn_ingress_filter(ctx, TCP_FLOW_EVENT_NORMAL);
 	if (r != -ENOENT || tcp_segment_len(ctx, th) < 0)
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
 
@@ -232,7 +230,7 @@ tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th,
 					 "Invalid cookie, retcode=%d", r);
 
 	count_traffic_stat(ctx, XFW_SYNPROXY_RECEIVED);
-	tcp_auth_conn_add(addr);
+	tcp_flow_conn_add(ctx);
 
 	return XFW_CTX_CONTINUE;
 }

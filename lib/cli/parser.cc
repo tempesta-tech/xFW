@@ -377,7 +377,8 @@ private:
  */
 class ParserManager {
 public:
-	ParserManager(std::shared_ptr<LineConsumer> root): root_(root)
+	ParserManager(std::shared_ptr<LineConsumer> root)
+		: root_(std::move(root))
 	{}
 
 	void
@@ -556,8 +557,7 @@ boost::asio::ip::address
 convert_ip(std::string_view ip)
 {
 	try {
-		auto ipb = boost::asio::ip::address::from_string(std::string(ip));
-		return ipb;
+		return boost::asio::ip::make_address(ip);
 	}
 	catch(const boost::system::system_error &e)
 	{

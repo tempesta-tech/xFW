@@ -183,7 +183,7 @@ static __always_inline bool
 tcp_syn_drop_enabled(const XfwGlobalCtx *ctx)
 {
 	return deployment_mode == XFW_MODE_SCRUBBER
-	       && ctx->cfg->rules.syn_drop.enabled;
+	       && ctx->cfg->rules.tcp_syn_drop.enabled;
 }
 
 /*

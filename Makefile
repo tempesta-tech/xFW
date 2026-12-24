@@ -22,10 +22,10 @@ INCLUDEDIR ?= $(DESTDIR)${PREFIX}/include
 # Clang can select a newer GCC runtime installation for which the corresponding
 # libstdc++ development headers are not installed. Use the complete toolchain
 # selected by the system C++ compiler instead.
-GCC_INSTALL_DIR := $(dir $(shell g++ -print-libgcc-file-name))
+export CLANG_CXX_TOOLCHAIN := --gcc-install-dir=$(dir $(shell g++ -print-libgcc-file-name))
 
-CC	:= clang-19
-CXX	:= clang++-19 --gcc-install-dir=$(GCC_INSTALL_DIR)
+CC	:= clang
+CXX	:= clang++ $(CLANG_CXX_TOOLCHAIN)
 CFLAGS	:= -Wall -Werror
 LDFLAGS	:= -lfmt -lboost_program_options
 

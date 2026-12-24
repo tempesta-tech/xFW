@@ -472,17 +472,16 @@ tcp_rcv_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 }
 
 static __always_inline int
-__tcp_rcv_ack_syncookie(const XfwGlobalCtx *ctx, struct tcphdr *th,
-			const XfwSockAddr *addr)
+__tcp_rcv_ack_syncookie(const XfwGlobalCtx *ctx, struct tcphdr *th)
 {
 	XfwTcpSynCookieTs *ts = __tcp_get_syncookie_ts();
 	XFW_ASSERT(ts);
 
 	if (!tcp_syncookies_flood_mode(ctx, ts))
-		return tcp_flow_conn_ingress_filter(ctx, TCP_AUTH_EVENT_NORMAL);
+		return tcp_flow_conn_ingress_filter(ctx, TCP_FLOW_EVENT_NORMAL);
 
 	/* Do not check SYN cookie if the ACK belongs to a known flow. */
-	if (tcp_flow_has_conn(ctx, addr))
+	if (tcp_flow_has_conn(ctx))
 		return XFW_CTX_CONTINUE;
 
 	/* Perform SYN-cookie-specific ACK validation. */
@@ -508,21 +507,19 @@ __tcp_rcv_ack_syncookie(const XfwGlobalCtx *ctx, struct tcphdr *th,
  * These may be regular ACKs or ACKs finishing TCP handshake.
  */
 static __always_inline int
-tcp_rcv_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th,
-		   const XfwSockAddr *addr)
+tcp_rcv_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 {
 	if (tcp_syncookie_enabled(ctx))
-		return __tcp_rcv_ack_syncookie(ctx, th, addr);
+		return __tcp_rcv_ack_syncookie(ctx, th);
 
 	if (tcp_synproxy_ack_enabled(ctx))
-		return tcp_synproxy_ack_filter(ctx, th, addr);
+		return tcp_synproxy_ack_filter(ctx, th);
 
 	/*
 	 * Scrubber mode and/or no specific filtering for ACK segments
 	 * by SYN cookies or proxy.
 	 */
-	return tcp_auth_conn_ingress_filter(ctx, addr,
-					    TCP_AUTH_EVENT_NORMAL);
+	return tcp_flow_conn_ingress_filter(ctx, TCP_FLOW_EVENT_NORMAL);
 }
 
 /**

@@ -38,6 +38,10 @@ clean:
 
 -include $(DEPS)
 
+TIDY_EXT := c
+TIDY_FLAGS = $(CFLAGS) $(INCLUDES)
+include ../scripts/clang-tidy.mk
+
 test:
 
 FORCE:

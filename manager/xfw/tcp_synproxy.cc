@@ -17,6 +17,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <experimental/scope>
 #include <fstream>
 #include <sstream>
@@ -156,7 +157,7 @@ nft(const std::string &input, bool list = false)
 		r = posix_spawn(&child, "/usr/sbin/nft", &actions, nullptr,
 				list ? list_args : apply_args, environ);
 	posix_spawn_file_actions_destroy(&actions);
-	verify(r == 0, "Unable to execute nft: {}", std::strr(r));
+	verify(r == 0, "Unable to execute nft: {}", std::strerror(r));
 	bool exited = false;
 	auto process_guard = std::experimental::scope_exit([&] {
 		if (!exited) {

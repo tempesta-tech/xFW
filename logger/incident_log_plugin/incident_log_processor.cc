@@ -7,7 +7,7 @@
 
 #include <format>
 #include <span>
-#include <spdlog/spdlog.h>
+#include "../../lib/spdlog.hh"
 
 #include "../../fw/libtus/error.hh"
 
