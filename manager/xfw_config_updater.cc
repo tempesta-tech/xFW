@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include <algorithm>
 #include <numeric>
 
 #include "../bpf_uapi/tcp_anomaly_features.h"
@@ -74,8 +75,11 @@ private:
 		       "Unexpected bytes count at XFWCfg::flags");
 
 		const auto &config = xfw.get_config();
-		if (!config.has_value())
+		if (!config.has_value()) {
+			if (msg_flags_.test(TempestaRPC::XFWOpt_XFW_CONFIG_PATCH))
+				config_.synproxy_enabled_ = xfw.get_synproxy_config();
 			return;
+		}
 
 		if (msg_flags_.test(TempestaRPC::XFWOpt_XFW_CONFIG_PATCH)) {
 			// We are going to patch the old config if possible.
@@ -120,6 +124,7 @@ protected:
 	void prepare_tcp_flow_filter();
 	void prepare_syncookie_filter();
 	void prepare_tcp_syn_drop_filter();
+	void prepare_synproxy_filter();
 
 	void prepare_tcp_flags_filter();
 
@@ -172,6 +177,7 @@ private:
 void
 update_xfw_config(const TempestaRPC::XFWCfg &cfg, Xfw &xfw)
 {
+	std::lock_guard lock(xfw.update_mutex());
 	XfwConfigUpdater r(xfw, cfg);
 	r.prepare_update();
 	r.commit_update(xfw);
@@ -198,6 +204,7 @@ XfwConfigUpdater::prepare_update()
 	prepare_evaluation_mode();
 	prepare_syncookie_filter();
 	prepare_tcp_syn_drop_filter();
+	prepare_synproxy_filter();
 
 	// Syncookies modify the workflow by creating a cookie in response and
 	// sending data back to the user (see syn_filter).
@@ -205,6 +212,8 @@ XfwConfigUpdater::prepare_update()
 	verify(!config_.evaluation_mode_.enabled_ ||
 	       !config_.syncookie_filter_.has_value(), "Syncookies are not allowed"
 	       " in evaluation mode");
+	verify(!config_.evaluation_mode_.enabled_ || !config_.synproxy_enabled_,
+	       "SYN proxy is not allowed in evaluation mode");
 
 	prepare_tcp_flags_filter();
 	prepare_icmp_rules();
@@ -523,6 +532,17 @@ XfwConfigUpdater::prepare_tcp_syn_drop_filter()
 		filter->block_timeout(),
 		filter->retry_count()
 	);
+}
+
+void
+XfwConfigUpdater::prepare_synproxy_filter()
+{
+	using namespace TempestaRPC;
+	const bool on = msg_flags_.test(XFWOpt_TCP_SYNPROXY_ON);
+	const bool off = msg_flags_.test(XFWOpt_TCP_SYNPROXY_OFF);
+	verify(!(on && off), "Conflicting tcp_synproxy flags");
+	if (on || off)
+		config_.synproxy_enabled_ = on;
 }
 
 void

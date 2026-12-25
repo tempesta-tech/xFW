@@ -7,6 +7,7 @@
  * The entire architecture is defined in the BPF map file: incident_log_maps.h.
  */
 
+#include "../../lib/spdlog.hh"
 #include "../../fw/logger/plugin_interface.hh"
 #include "../../fw/logger/clickhouse/clickhouse_with_reconnect.hh"
 #include "../../fw/logger/clickhouse/lazy_init_clickhouse.hh"

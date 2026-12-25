@@ -208,8 +208,10 @@ tcp_flow_is_conn_outdated(const XfwGlobalCtx *ctx, const XfwTcpConnState *conn)
 static __always_inline bool
 tcp_flow_has_conn(const XfwGlobalCtx *ctx)
 {
-	struct XfwTcpFlowContext flow_ctx;
+	if (!ctx->cfg->rules.tcp_flow.enabled)
+		return false;
 
+	struct XfwTcpFlowContext flow_ctx;
 	if (unlikely(tcp_flow_init_ctx(ctx, &flow_ctx, true)))
 		return true;
 
@@ -320,7 +322,7 @@ tcp_flow_conn_egress_learning(const XfwGlobalCtx *ctx,
 	 *
 	 * 2. Learning mode when the flow filter is inactive (or rules not loaded):
 	 *    - Adds all observed connections to the trusted set regardless of
--        *      SYN/ACK flags.
+	 *      SYN/ACK flags.
 	 *    - This ensures that traffic from pre-existing connections is not
 	 *      disrupted while the filter is inactive.
 	 *

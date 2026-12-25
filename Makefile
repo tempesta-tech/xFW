@@ -22,11 +22,11 @@ INCLUDEDIR ?= $(DESTDIR)${PREFIX}/include
 # Clang can select a newer GCC runtime installation for which the corresponding
 # libstdc++ development headers are not installed. Use the complete toolchain
 # selected by the system C++ compiler instead.
-GCC_INSTALL_DIR := $(dir $(shell g++ -print-libgcc-file-name))
+export CLANG_CXX_TOOLCHAIN := --gcc-install-dir=$(dir $(shell g++ -print-libgcc-file-name))
 
-CC	:= clang-19
-CXX	:= clang++-19 --gcc-install-dir=$(GCC_INSTALL_DIR)
-CFLAGS	:= -Wall
+CC	:= clang
+CXX	:= clang++ $(CLANG_CXX_TOOLCHAIN)
+CFLAGS	:= -Wall -Werror
 LDFLAGS	:= -lfmt -lboost_program_options
 
 DEBUG ?= 0
@@ -69,9 +69,12 @@ help:
 	@echo " * 'help'	- Show this help message"
 	@echo " * 'print-all'	- Print out all makefile variables computed in runtime"
 
-SUBDIRS := lib cli manager loader bpf logger t benchmarks
+SUBDIRS := bpf lib cli manager loader t benchmarks logger
 
 .PHONY: $(SUBDIRS) prepare_dirs
+
+# Finish each module before starting the next; recursive builds stay parallel.
+.NOTPARALLEL:
 
 build: $(SUBDIRS)
 
@@ -113,17 +116,18 @@ clean: FORCE
 	@rm -rf $(BUILD_DIR)
 	@for dir in $(SUBDIRS); do \
 		echo "Cleaning $$dir..."; \
-		$(MAKE) -C $$dir clean; \
+		$(MAKE) -C $$dir clean || exit $$?; \
 	done
 
 install:
 	@echo "Installing executables to $(BINDIR)"
 	@install -d -m 755 ${BINDIR} ${SBINDIR} ${LIBDIR} ${INCLUDEDIR}
-	install -m 755 xfwctl $(BINDIR)
+	install -m 755 scripts/xfwctl $(BINDIR)
 	install -m 755 fw/scripts/set_irq_affinity.sh $(LIBDIR)
+	install -m 755 scripts/xfw_synproxy.sh $(LIBDIR)
 	@for dir in $(SUBDIRS); do \
 		echo "Installing $$dir..."; \
-		$(MAKE) -C $$dir install; \
+		$(MAKE) -C $$dir install || exit $$?; \
 	done
 
 test:

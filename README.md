@@ -79,9 +79,9 @@ techniques, observability, and performance evaluation.
 
 - **Volumetric flood mitigation:** TCP SYN, ACK, RST, FIN, NULL, XMAS, and other
   flag floods; UDP floods; and ICMPv4/ICMPv6 floods.
-- **TCP defenses:** high-performance SYN cookies in host mode, SYN/RST rate
-  limiting in gateway mode, TCP flow tracking, and configurable
-  anomaly checks.
+- **TCP defenses:** high-performance SYN cookies and proxy,
+  SYN retransmission authentication, SYN/RST rate limiting, TCP flow tracking,
+  handshake-aware authentication, and configurable anomaly checks.
 - **DNS protection:** protects authoritative and recursive DNS over UDP/53 from
   malformed traffic, reflection, and amplification, including unsolicited or
   oversized responses and anomalous queries.
@@ -158,12 +158,12 @@ repository also contains the [TRex workload sources](t/trex/).
 
 ### Requirements
 
-- Ubuntu Server 24.04.3 LTS or later
+- Ubuntu Server 26.04.1 LTS or later
 - Linux kernel 6.8 or later with BPF syscall and event support, BTF, BPF JIT,
   eBPF JIT, and SYN cookies enabled
 - A network driver with native XDP support for best performance, or SKB/generic
   mode for compatibility
-- Clang 19 for a source build
+- Clang 19 or higher and the matching `clang-tidy` for a source build
 - amd64/x86-64; the documented BPF build currently uses x86-64 system headers
 
 ClickHouse 21.1 or later is optional and is needed only for security-event
@@ -172,18 +172,19 @@ for the complete kernel requirement list.
 
 ### Build from source
 
-Install the build and runtime dependencies on Ubuntu 24.04:
+Install the build and runtime dependencies on Ubuntu.
 
 ```bash
 sudo apt update
-sudo apt install -y git curl cmake make g++ pkgconf jq bc ethtool xdp-tools \
-    clang-19 clang-tools-19 clang-tidy-19 clang-format-19 \
+sudo apt install -y git curl cmake make clang clang-tidy g++ pkgconf jq bc ethtool xdp-tools \
     libboost-all-dev flatbuffers-compiler libflatbuffers-dev \
     libprotobuf-dev libgrpc++-dev libfmt-dev libspdlog-dev \
     libmaxminddb-dev libbpf-dev libbpf-tools libgtest-dev \
     libbenchmark-dev linux-tools-common \
     linux-tools-generic linux-cloud-tools-generic
 ```
+
+The build uses `clang`, `clang++`, and `clang-tidy` from `PATH`.
 
 Clone the public repositories, build an optimized binary, and install it under
 `/opt/tempesta`:
@@ -259,6 +260,82 @@ The repository also includes a [native-XDP gateway configuration](examples/xfw-n
 [DNS protection rules](examples/xfw-dns-rules.conf), and more context in the
 [step-by-step policy guide](https://tempesta-tech.com/tempesta-escudo/knowledge-base/Quick-start/).
 
+### Gateway SYN proxy
+
+The SYN proxy answers SYNs in XDP and hands validated cookie ACKs to Linux
+SYNPROXY. Linux establishes the backend connection and translates TCP sequence
+numbers, ACKs, SACK blocks and timestamps. Both directions must traverse the
+same gateway. This draft supports address-preserving routing in the default
+conntrack zone; NAT on protected flows and GRE inner-flow proxying are not
+supported.
+
+Install the runtime tools before starting xFW in gateway mode. Gateway startup
+uses them to prepare SYN proxy even when the `tcp_synproxy` rule is disabled.
+
+```bash
+sudo apt install nftables util-linux kmod jq
+```
+
+The manager runs `/usr/sbin/nft` from `nftables`. `xfwctl` uses `nft`,
+`flock` (from `util-linux`), `modprobe` (from `kmod`), and `jq`.
+
+Set `"deployment-mode": "gw"` in `xfw.json` and configure the interfaces that
+receive the TCP traffic. Run `sudo /opt/tempesta/bin/xfwctl --check-req` to
+check the gateway kernel configuration. Gateway mode prepares Linux SYNPROXY
+and creates the gateway-only BPF map. Protection starts when the manager
+receives this rule:
+
+```text
+xfw {
+    tcp_synproxy;
+
+    tcp_anomaly_filter syn_with_payload;
+}
+```
+
+The rule applies to every IPv4 and IPv6 TCP destination and port on those
+interfaces, including services on the gateway itself. Source ALLOW, BLOCK and
+rate-limit rules keep their existing precedence. SYNs carrying TCP payload
+are unsupported. The rule is available only in gateway mode and conflicts
+with evaluation mode. See the [gateway rules example](examples/xfw-synproxy-rules.conf).
+
+Use `tcp_synproxy/del;` in a patch update to stop issuing challenges. Omitting
+the rule from a full configuration also disables it. Omitting it from a patch
+preserves the current setting. Outstanding cookie ACKs have a 120-second
+grace period. The nftables handoff expires automatically. The next
+configuration update or manager restart removes the dormant rules and
+restores the owned conntrack setting. Finish cleanup before enabling
+evaluation mode.
+
+SYN proxy and SYN cookies aren't compatible with TCP SYN carrying data, so it's
+recommended to add `tcp_anomaly_filter syn_with_payload` rule (as in the example
+above) with synproxy or syncookies.
+
+Gateway preparation requires nftables, IPv6, conntrack, SYNPROXY and BTF for
+the conntrack kfuncs (including module BTF for modular conntrack). Include
+VLAN interfaces before preparation. Re-prepare the gateway after topology
+changes. Enabling the rule sets `net.netfilter.nf_conntrack_tcp_loose=0`
+for the network namespace. Connections established before activation may need
+to reconnect. A gateway started with the rule off retains its conntrack setting.
+
+The nftables handoff runs at priority `10` in both INPUT and FORWARD. Apply
+local-service and forwarding ACLs before those hooks. A cookie ACK has
+conntrack state `INVALID`. The ACLs must permit it for authorized services
+before a general INVALID drop. SYNPROXY consumes the ACK and sends the
+server-side SYN through OUTPUT. Later rules in INPUT or FORWARD cannot enforce
+admission for that handshake.
+
+Closing tuples follow normal conntrack retention. The manager recovers the
+runtime state on restart. A full stop verifies detachment on the recorded
+interface indexes, restores the owned conntrack setting and retains the
+dormant nftables translation object for established connections. If a
+configured interface was renamed while XDP is still attached, restore its
+current name to the configuration and retry the stop.
+
+The draft has build-only validation; verifier acceptance, functional behavior
+and PPS/CPS remain untested. Spoofed SYNs and invalid cookie ACKs stop in XDP;
+accepted traffic still pays for Linux forwarding and conntrack translation.
+
 ### Daily operations
 
 ```bash
@@ -276,9 +353,12 @@ curl http://127.0.0.1:9090/metrics
 sudo /opt/tempesta/bin/xfwctl --stop
 ```
 
-`xfwctl --stop` unloads all programs managed by `xdp-loader` and removes the
-`clsact` qdisc from each configured interface. Check for coexisting XDP or TC
-applications before using it on a shared interface.
+`xfwctl --stop` stops the manager and incident logger, unpins xFW's TCX egress
+links, and unpins its BPF programs and maps. It also attempts to detach native,
+generic, and offloaded XDP programs from every configured interface without
+checking program ownership. The same XDP cleanup is used by `--unload-bpf`,
+`--reload-bpf`, and `--restart`. Check for other XDP applications before using
+these commands on a shared interface.
 
 See [Observability](https://tempesta-tech.com/tempesta-escudo/knowledge-base/Observability/)
 to enable ClickHouse event logging and interpret counters and drop reasons.
@@ -297,6 +377,11 @@ to enable ClickHouse event logging and interpret counters and drop reasons.
 | Test setup and raw benchmark output | [Performance](https://tempesta-tech.com/tempesta-escudo/knowledge-base/Performance/) and [repository notes](doc/perf.md) |
 
 ## Development
+
+Each build runs `clang-tidy` on the xFW C and C++ sources it builds, including
+the BPF programs. An incremental build rechecks those sources even when their
+objects are up to date. Warnings from checks enabled in [.clang-tidy](.clang-tidy)
+fail the build.
 
 After a successful build, run the repository's unit test targets with:
 
@@ -319,6 +404,18 @@ sudo cat /sys/kernel/tracing/trace_pipe  # Press Ctrl-C to stop.
 Run `make help` for all top-level build targets. A custom install prefix is
 supported with `sudo make install PREFIX=/custom/path`; set
 `TEMPESTA_XFW_PATH=/custom/path` when running `xfwctl` from another location.
+
+### Guidelines
+
+In general, we use
+[Tempesta FW Development Guidelines](https://tempesta-tech.com/knowledge-base/Development-guidelines/).
+
+There are also the project specific considerations:
+1. All functions with prefix `_filter()` must return `XFW_*` codes, such as
+   `XFW_CTX_PASS`, `XFW_CTX_DROP`, `XFW_CTX_CONTINUE`.
+2. Prefer `VERIFY_TRUE_OR_RETURN()` statements for eBPF verifier satisfaction and
+   use common `if` statements for normal program logic.
+
 
 ## Contributing and support
 

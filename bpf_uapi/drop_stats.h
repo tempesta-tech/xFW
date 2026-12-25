@@ -60,7 +60,7 @@ enum XfwDropStat {
 	XFW_DROP_DNS_ANSWER_ANOMALY,
 	XFW_DROP_SYN_BLOCKED,
 	XFW_DROP_SYN_CPU_AFFINITY_ERROR,
-
+	XFW_DROP_SYNPROXY_FAILED,
 	XFW_DROP_STAT_MAX
 };
 
@@ -71,10 +71,8 @@ enum XfwDropStat {
 // because this syntax makes the mapping between enum values and
 // string literals explicit and less error-prone.
 //
-// GCC and Clang warn in C++ mode that this is a "C99 extension"
-// (-Wc99-designator), but the generated code is perfectly valid and
-// supported by both compilers. We suppress the warning to keep the
-// initialization concise and consistent between C and C++ builds.
+// In C++ mode Clang warns about this extension and GCC requires the
+// initializers to appear in enum order.
 #endif
 static const struct XfwStatInfo xfw_drop_stats[] = {
 	[XFW_DROP_ICMP_BLOCKED]			= {"xfw_icmp_blocked",
@@ -223,6 +221,8 @@ static const struct XfwStatInfo xfw_drop_stats[] = {
 						   "rule: SYN state promotion "
 						   "failed. Check IRQ/CPU affinity "
 						   "for correct SYN validation"},
+	[XFW_DROP_SYNPROXY_FAILED]		= {"xfw_synproxy_failed",
+						   "Blocked by gateway SYN proxy"},
 };
 XFW_STAT_ARRAY_ASSERT(xfw_drop_stats, XFW_DROP_STAT_MAX);
 

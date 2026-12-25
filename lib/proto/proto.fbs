@@ -49,7 +49,9 @@ enum XFWOpt : byte {
 	TCP_RST_FLAGS_FILTER_OFF	= 9,
 	DNS_FILTER_ON               	= 10,
 	DNS_FILTER_OFF             	= 11,
-	IP_PROTO_FILTER_OFF		= 12
+	IP_PROTO_FILTER_OFF		= 12,
+	TCP_SYNPROXY_ON			= 13,
+	TCP_SYNPROXY_OFF		= 14
 }
 
 table Syncookie {
@@ -62,6 +64,18 @@ table TcpSynDrop {
 	max_delay: uint64;
 	block_timeout: uint64;
 	retry_count: uint32;
+}
+
+enum SynproxyOperation : byte {
+	REPLACE,
+	ADD,
+	DELETE
+}
+
+table Synproxy {
+	operation: SynproxyOperation = REPLACE;
+	net4s: [Net4];
+	net6s: [Net6];
 }
 
 table TcpAnomaly {

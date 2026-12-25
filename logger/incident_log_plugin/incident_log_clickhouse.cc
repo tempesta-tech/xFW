@@ -7,7 +7,7 @@
  * The entire architecture is defined in the BPF map file: incident_log_maps.h.
  */
 #include <netinet/in.h>
-#include <spdlog/spdlog.h>
+#include "../../lib/spdlog.hh"
 
 #include <clickhouse/exceptions.h>
 

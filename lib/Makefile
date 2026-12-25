@@ -21,18 +21,18 @@ t: cli
 clean: FORCE
 	@for dir in $(SUBDIRS); do \
 		echo "Cleaning $$dir..."; \
-		$(MAKE) -C $$dir clean; \
+		$(MAKE) -C $$dir clean || exit $$?; \
 	done
 
 install:
 	@for dir in $(SUBDIRS); do \
 		echo "Installing $$dir..."; \
-		$(MAKE) -C $$dir install; \
+		$(MAKE) -C $$dir install || exit $$?; \
 	done
 
 test:
 	@for dir in $(SUBDIRS); do \
-		$(MAKE) -C $$dir test; \
+		$(MAKE) -C $$dir test || exit $$?; \
 	done
 
 FORCE:

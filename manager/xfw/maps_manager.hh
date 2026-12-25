@@ -124,6 +124,8 @@ public:
 
 public:
 	void turn_filtration_on();
+	bool synproxy_enabled();
+	void set_synproxy_enabled(bool enabled);
 	
 private:
 	struct SrcRules

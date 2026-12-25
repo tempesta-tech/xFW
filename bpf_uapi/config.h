@@ -36,6 +36,10 @@ typedef struct XfwRulesCfgTcpFlow {
 	bool			enabled;
 } XfwRulesCfgTcpFlow;
 
+typedef struct XfwRulesCfgSynproxy {
+	bool			enabled;
+} XfwRulesCfgSynproxy;
+
 typedef struct XfwRulesCfgDns {
 	bool			enabled;
 } XfwRulesCfgDns;
@@ -67,15 +71,16 @@ typedef struct XfwRulesCfgTcpSynDrop {
 } XfwRulesCfgTcpSynDrop;
 
 typedef struct XfwRulesCfg {
-	XfwEvaluationMode		evaluation_mode;
-	XfwRulesCfgIpProto		ip_proto;
-	XfwRulesCfgSyncookie		syncookie;
-	XfwRulesCfgTcpSynDrop		tcp_syn_drop;
-	XfwRulesCfgTcpAnomaly		tcp_anomaly;
-	XfwRulesCfgTcpFlow		tcp_flow;
-	XfwRulesCfgDns			dns;
-	XfwActionRule			tcp_flags[XFW_FLAGS_FILTER_MAX];
-	XfwActionRule			defaults[XFW_DEFAULT_MAX];
+	XfwEvaluationMode	evaluation_mode;
+	XfwRulesCfgIpProto	ip_proto;
+	XfwRulesCfgSyncookie	syncookie;
+	XfwRulesCfgTcpSynDrop	tcp_syn_drop;
+	XfwRulesCfgTcpAnomaly	tcp_anomaly;
+	XfwRulesCfgTcpFlow	tcp_flow;
+	XfwRulesCfgDns		dns;
+	XfwRulesCfgSynproxy	synproxy;
+	XfwActionRule		tcp_flags[XFW_FLAGS_FILTER_MAX];
+	XfwActionRule		defaults[XFW_DEFAULT_MAX];
 } __attribute__((aligned(8))) XfwRulesCfg;
 
 typedef struct XfwPacketRate {

@@ -179,6 +179,13 @@ struct {
 	__array(values, struct XfwSynStage2Ipv6Map);
 } MAP_SYN_STAGE2_IPV6_REF SEC(".maps");
 
+static __always_inline bool
+tcp_syn_drop_enabled(const XfwGlobalCtx *ctx)
+{
+	return deployment_mode == XFW_MODE_SCRUBBER
+	       && ctx->cfg->rules.tcp_syn_drop.enabled;
+}
+
 /*
  * Move a tuple from the large stage 1 map to the smaller stage 2 map.
  *

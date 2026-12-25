@@ -13,6 +13,7 @@
 #include "../lib/log.hh"
 
 #include <boost/asio.hpp>
+#include <utility>
 
 namespace net = boost::asio;
 namespace beast = boost::beast;
@@ -22,7 +23,7 @@ static std::string
 get_grpc_server_address(const po::variables_map &vm)
 {
 	//Address validation with boost::asio. Throw on error.
-	(void) net::ip::address::from_string(vm["listen"].as<std::string>());
+	(void) net::ip::make_address(vm["listen"].as<std::string>());
 
 	return vm["listen"].as<std::string>() + ":"
 		+ std::to_string(vm["port"].as<uint16_t>());
@@ -31,7 +32,7 @@ get_grpc_server_address(const po::variables_map &vm)
 static net::ip::address
 get_http_server_address(const po::variables_map &vm)
 {
-	return net::ip::address::from_string(vm["listen"].as<std::string>());
+	return net::ip::make_address(vm["listen"].as<std::string>());
 }
 
 static uint16_t
@@ -52,7 +53,8 @@ TMServer::TMServer(net::any_io_executor executor, const po::variables_map &vm) t
 	: grpc_address_(get_grpc_server_address(vm))
 	, http_address_(get_http_server_address(vm))
 	, http_port_(get_http_server_port(vm)), xfw_{get_geoip(vm)}
-	, executor_(executor), acceptor_{executor_, {http_address_, http_port_}}
+	, executor_(std::move(executor))
+	, acceptor_{executor_, {http_address_, http_port_}}
 {
 	TE_INF("Http server listening on {}:{}", vm["listen"].as<std::string>(),
 		http_port_);
@@ -73,7 +75,7 @@ TMServer::~TMServer()
 }
 
 void
-TMServer::grpc_thread_function(std::stop_token stoken)
+TMServer::grpc_thread_function(const std::stop_token &stoken)
 try
 {
 	ManagerGrpcService service(xfw_);

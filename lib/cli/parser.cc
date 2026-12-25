@@ -284,6 +284,23 @@ protected:
 		std::optional<uint32_t>		p_timer_sec_;
 	};
 
+	class TcpSynproxySection final : public Section {
+	public:
+		TcpSynproxySection(XfwConf &conf)
+			: Section("tcp_synproxy", {},
+				  std::make_unique<EditProcessor>()), conf_(conf)
+		{}
+
+	private:
+		bool process_attributes() override { return false; }
+		std::pair<bool, std::shared_ptr<LineConsumer>> process_body() override
+		{
+			throw Except("tcp_synproxy does not accept a rule body");
+		}
+		void commit() override;
+		XfwConf	&conf_;
+	};
+
 	class RatelimitSection final: public Section
 	{
 	public:
@@ -360,7 +377,8 @@ private:
  */
 class ParserManager {
 public:
-	ParserManager(std::shared_ptr<LineConsumer> root): root_(root)
+	ParserManager(std::shared_ptr<LineConsumer> root)
+		: root_(std::move(root))
 	{}
 
 	void
@@ -464,6 +482,8 @@ XfwSection::process_body()
 		return {true, std::make_shared<TcpSyncookieSection>(xfw_conf_)};
 	else if (name == "tcp_syn_drop"sv)
 		return {true, std::make_shared<TcpSynDropSection>(xfw_conf_)};
+	else if (name == "tcp_synproxy"sv)
+		return {true, std::make_shared<TcpSynproxySection>(xfw_conf_)};
 	else if (name == "net"sv)
 		return {true, std::make_shared<ProtectedNetSection>(xfw_conf_)};
 	else if (name == "icmp"sv)
@@ -537,8 +557,7 @@ boost::asio::ip::address
 convert_ip(std::string_view ip)
 {
 	try {
-		auto ipb = boost::asio::ip::address::from_string(std::string(ip));
-		return ipb;
+		return boost::asio::ip::make_address(ip);
 	}
 	catch(const boost::system::system_error &e)
 	{
@@ -613,6 +632,21 @@ read_port(std::string_view lv)
 		throw Except("Port must be 0 < {} <= {}", port, MAX_PORTS);
 
 	return port;
+}
+
+void
+XfwSection::TcpSynproxySection::commit()
+{
+	using Opt = XfwConf::Opt;
+	if (!section_alias_.empty() || conf_.flags_.test(Opt::TCP_SYNPROXY_ON)
+	    || conf_.flags_.test(Opt::TCP_SYNPROXY_OFF))
+		throw Except("Only one unnamed tcp_synproxy section is allowed");
+
+	auto operation = edit_processor_->get_result();
+	if (operation && *operation != EditProcessor::EditType::DELETE)
+		throw Except("Operation '{}' is not allowed with tcp_synproxy",
+			     EditProcessor::to_string(*operation));
+	conf_.flags_.set(operation ? Opt::TCP_SYNPROXY_OFF : Opt::TCP_SYNPROXY_ON);
 }
 
 std::optional<uint16_t>

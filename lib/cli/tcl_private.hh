@@ -309,6 +309,8 @@ public:
 		DNS_FILTER_ON			= 10,
 		DNS_FILTER_OFF			= 11,
 		IP_PROTO_FILTER_OFF		= 12,
+		TCP_SYNPROXY_ON			= 13,
+		TCP_SYNPROXY_OFF		= 14,
 		_MAX_BIT
 	};
 

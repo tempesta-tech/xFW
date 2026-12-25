@@ -161,12 +161,7 @@ usage(const char *prog)
 static int
 parse_load_mode(const char *name, XfwLoadMode *mode)
 {
-	enum {
-		MODE_START,
-		MODE_HAVE_DEPLOYMENT,
-		MODE_HAVE_DNS,
-		MODE_COMPLETE,
-	} state = MODE_START;
+	bool have_deployment = false;
 	const char *token, *end;
 	size_t len, i;
 
@@ -181,16 +176,8 @@ parse_load_mode(const char *name, XfwLoadMode *mode)
 			goto invalid;
 
 		if (len == sizeof("dns") - 1 && !memcmp(token, "dns", len)) {
-			switch (state) {
-			case MODE_START:
-				state = MODE_HAVE_DNS;
-				break;
-			case MODE_HAVE_DEPLOYMENT:
-				state = MODE_COMPLETE;
-				break;
-			default:
+			if (mode->dns)
 				goto invalid;
-			}
 			mode->dns = true;
 		}
 		else {
@@ -200,29 +187,86 @@ parse_load_mode(const char *name, XfwLoadMode *mode)
 					       len))
 					break;
 			}
-			if (i == ARRAY_SIZE(deployment_modes))
+			if (i == ARRAY_SIZE(deployment_modes) || have_deployment)
 				goto invalid;
 
-			switch (state) {
-			case MODE_START:
-				state = MODE_HAVE_DEPLOYMENT;
-				break;
-			case MODE_HAVE_DNS:
-				state = MODE_COMPLETE;
-				break;
-			default:
-				goto invalid;
-			}
+			have_deployment = true;
 			mode->deployment_mode = deployment_modes[i].mode;
 		}
 
 		if (!end)
-			return 0;
+			break;
 	}
+	return 0;
 
 invalid:
 	fprintf(stderr, "Invalid load mode: '%s'\n", name);
 	return -EINVAL;
+}
+
+static bool
+synproxy_conntrack_btf(const struct btf *btf)
+{
+	return btf__find_by_name_kind(btf, "bpf_xdp_ct_lookup", BTF_KIND_FUNC) > 0
+		&& btf__find_by_name_kind(btf, "bpf_ct_release", BTF_KIND_FUNC) > 0
+		&& btf__find_by_name_kind(btf, "nf_conn", BTF_KIND_STRUCT) > 0;
+}
+
+/**
+ * Check real kernel symbols without loading BPF feature-probe programs.
+ */
+static int
+check_synproxy_support(void)
+{
+	static const char *const functions[] = {
+		"bpf_tcp_raw_gen_syncookie_ipv4",
+		"bpf_tcp_raw_check_syncookie_ipv4",
+		"bpf_tcp_raw_gen_syncookie_ipv6",
+		"bpf_tcp_raw_check_syncookie_ipv6",
+		/* IPv6 raw helpers are stubs when IPv6 is not built in. */
+		"__cookie_v6_init_sequence",
+		"__cookie_v6_check",
+	};
+	struct btf *vmlinux, *module = NULL;
+	size_t i;
+	int r;
+
+	vmlinux = btf__load_vmlinux_btf();
+	r = libbpf_get_error(vmlinux);
+	if (r) {
+		fprintf(stderr, "SYN proxy requires vmlinux BTF: %s\n",
+			strerror(-r));
+		return r;
+	}
+	for (i = 0; i < ARRAY_SIZE(functions); i++) {
+		if (btf__find_by_name_kind(vmlinux, functions[i], BTF_KIND_FUNC) > 0)
+			continue;
+		fprintf(stderr, "SYN proxy requires kernel BTF function '%s' "
+			"(built-in IPv6 and SYN cookies)\n", functions[i]);
+		r = -EOPNOTSUPP;
+		goto out;
+	}
+	if (synproxy_conntrack_btf(vmlinux)) {
+		r = 0;
+		goto out;
+	}
+	module = btf__load_module_btf("nf_conntrack", vmlinux);
+	r = libbpf_get_error(module);
+	if (r) {
+		module = NULL;
+		fprintf(stderr, "SYN proxy requires loaded nf_conntrack with BTF "
+			"and XDP conntrack kfuncs: %s\n", strerror(-r));
+		goto out;
+	}
+	if (!synproxy_conntrack_btf(module)) {
+		fprintf(stderr, "SYN proxy requires bpf_xdp_ct_lookup, "
+			"bpf_ct_release and nf_conn in kernel/module BTF\n");
+		r = -EOPNOTSUPP;
+	}
+out:
+	btf__free(module);
+	btf__free(vmlinux);
+	return r;
 }
 
 static const XfwProg *
@@ -659,6 +703,12 @@ load_program(const XfwProg *desc, const char *pin_root,
 	size_t i;
 	int r, ncpus = 0;
 
+	if (desc == &main_xdp && mode->deployment_mode == XFW_MODE_GW) {
+		r = check_synproxy_support();
+		if (r)
+			return r;
+	}
+
 	r = check_pin_root(pin_root);
 	if (r)
 		return r;
@@ -724,6 +774,11 @@ load_program(const XfwProg *desc, const char *pin_root,
 			if (r)
 				goto out;
 		}
+	}
+	if (desc == &main_xdp && mode->deployment_mode != XFW_MODE_GW) {
+		r = disable_map(obj, MAP_SYNPROXY_STR);
+		if (r)
+			goto out;
 	}
 
 	/*

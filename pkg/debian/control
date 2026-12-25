@@ -2,7 +2,7 @@ Source: tempesta-xfw
 Section: utils
 Priority: optional
 Maintainer: Tempesta Technologies <info@tempesta-tech.com>
-Build-Depends: debhelper-compat (= 13)
+Build-Depends: debhelper-compat (= 13), clang-tidy (>= 1:19) | clang-tidy-19
 
 Package: tempesta-xfw
 Architecture: amd64
@@ -22,4 +22,5 @@ Depends:
     libbpf-tools,
     libgtest-dev,
     xdp-tools
+Recommends: nftables
 Description: eBPF based comprehensive DDoS and bot protection network filter.
