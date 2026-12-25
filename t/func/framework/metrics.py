@@ -264,6 +264,10 @@ class PrometheusMetrics(BaseMetrics, Generic[T_Packets, T_Bytes]):
     xfw_syncookie_received_bytes: T_Bytes = None
     xfw_syncookie_failed_packets: T_Packets = None
     xfw_syncookie_failed_bytes: T_Bytes = None
+    xfw_synproxy_generated_packets: T_Packets = None
+    xfw_synproxy_generated_bytes: T_Bytes = None
+    xfw_synproxy_received_packets: T_Packets = None
+    xfw_synproxy_received_bytes: T_Bytes = None
     xfw_supported_protocol_ingress_packets: T_Packets = None
     xfw_supported_protocol_ingress_bytes: T_Bytes = None
     xfw_metadata_creation_failed_packets: T_Packets = None

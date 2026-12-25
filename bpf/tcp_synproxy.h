@@ -198,12 +198,22 @@ tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 		uint32_t ip_len = iph->ihl * 4;
 		VERIFY_TRUE_OR_RETURN(ip_len >= sizeof(*iph)
 				      && ip_len <= IPV4_MAXLEN, -EINVAL);
-		VERIFY_TRUE_OR_RETURN((void *)iph + ip_len <= ctx->hdr_cur.end,
-				      -EINVAL);
 		VERIFY_TRUE_OR_RETURN(tcp_ipv4_csum(iph, tcp_len, csum) == 0,
 				      -EINVAL);
-		csum = bpf_csum_diff(0, 0, (void *)iph, ip_len, 0);
-		VERIFY_TRUE_OR_RETURN(csum >= 0 && csum_fold(csum) == 0, -EINVAL);
+		/*
+		 * The verifier can prove only the base header is readable at
+		 * iph. Sum the options one bounds-checked word at a time.
+		 */
+		csum = bpf_csum_diff(0, 0, (void *)iph, sizeof(*iph), 0);
+		VERIFY_TRUE_OR_RETURN(csum >= 0, csum);
+		for (uint32_t off = sizeof(*iph); off < ip_len;
+		     off += sizeof(__be32)) {
+			const __be32 *word = (const void *)iph + off;
+			VERIFY_TRUE_OR_RETURN((void *)(word + 1) <= ctx->hdr_cur.end,
+					      -EINVAL);
+			csum += *word;
+		}
+		VERIFY_TRUE_OR_RETURN(csum_fold(csum) == 0, -EINVAL);
 		VERIFY_TRUE_OR_RETURN(!tcp_parse_opts_buffer(&c.opt), -EINVAL);
 		return bpf_tcp_raw_gen_syncookie_ipv4(iph, &c.th, tcp_len);
 	}

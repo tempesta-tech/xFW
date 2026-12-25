@@ -2,9 +2,9 @@
 
 ## Requirements
 
- * Python3.10 <=
- * ~~ TrafGen 0.6.8 <= ~~
- * ~~ TcpReplay 4.4.4 <= ~~
+ * `python3-venv`
+ * TrafGen 0.6.8 or higher
+ * TcpReplay 4.4.4 or higher
 
 ### Build XFW
 ```bash
@@ -27,10 +27,7 @@ sudo su
 cd t/func
 
 # create env and install the requirements
-./setup.sh
-
-# activate python env
-source .venv/bin/activate
+./setup.sh && source .venv/bin/activate
 
 # run tests
 pytest -s -vvv
@@ -83,9 +80,9 @@ pytest -s -vvv tests/test_metric.py::test_metrics_changes[udp-ip4]
 
 ## How to
 
-### Reconfigure XFW
+### Reconfigure xFW
 ```python
-from framework.xfw import XFW
+from framework.xfw import xFW
 
 async def test_new_config(xfw: XFW):
     await xfw.rules_set(
@@ -98,7 +95,7 @@ async def test_new_config(xfw: XFW):
         '''
     )
 ```
-At this stage, *xfw* is already running. You can just make some changes, and *rules_set* will apply them immediately.
+At this stage, xFW is already running. You can just make some changes, and `rules_set` will apply them immediately.
 
 ### Start Backend and Client
 All possible server and client fixtures
@@ -126,7 +123,7 @@ But there are global autofixtures *server* and *client* that automatically itera
 The *server* fixture automatically iterates through *tcp\_ip4\_server*, *tcp\_ip6\_server*, *udp\_ip4\_server*, and *udp\_ip6\_server*.
 The *client* fixture, respectively, iterates through *tcp\_ip4\_client*, *tcp\_ip6\_client*, *udp\_ip4\_client*, and *udp\_ip6\_client*.
 
-Additionally, the *ip\_version* fixture returns *ip4* or *ip6* if needed for the xfw config, and the *protocol* fixture
+Additionally, the `ip_version` fixture returns *ip4* or *ip6* if needed for the xFW config, and the *protocol* fixture
 returns *tcp* or *udp*.
 
 
@@ -205,11 +202,11 @@ async def test_metrics(
 ## Local network. Host
 
 For local development, we use network namespaces. It’s not enough to just create a regular peer interface pair
-and attach XFW to one of them. The issue in that case is Linux optimization, which forces traffic over the
+and attach xFW to one of them. The issue in that case is Linux optimization, which forces traffic over the
 loopback interface when interfaces are in the same local network.
 
 Network namespaces allow creating a fully independent network stack, as if it were another machine. In our
-setup, we have the xfwb1 interface for the backends and XFW, while xfwc1 is moved into the xfw-ns namespace. Each
+setup, we have the xfwb1 interface for the backends and xFW, while xfwc1 is moved into the xfw-ns namespace. Each
 interface is in a separate network. 
 
 In total, we have three networks. This topology allows us to create any number of clients and servers with
@@ -375,7 +372,16 @@ ip link set e1000 mtu 9000
 ## Run Different Configurations
 
 ### Host Mode + Veth
-The default network configuration. Nothing additional required. Just run
+The default test profile creates a veth pair and a network namespace. The
+running kernel needs `CONFIG_NET_NS=y` and `CONFIG_VETH=y` or `CONFIG_VETH=m`
+with the matching `veth` module installed. On Ubuntu you can check the running
+kernel's configuration with `grep`.
+
+```bash
+grep -E 'CONFIG_(NET_NS|VETH)[= ]' "/boot/config-$(uname -r)"
+```
+
+Run either command from `t/func`.
 
 ```bash
 pytest
@@ -417,8 +423,8 @@ pytest -c=profiles/host.gate.long.ini
 Short - for PR, just the most crucial
 Long - for daily
 
-### Host + DDOS
-Run tests from pcap files and verify XFW configs to prevent DDOS simulating
+### Host + DDoS
+Run tests from pcap files and verify XFW configs to prevent DDoS simulating
 
 ```bash
 pytest -c=profiles/host.ddos.ini
