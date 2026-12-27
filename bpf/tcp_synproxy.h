@@ -225,6 +225,16 @@ tcp_synproxy_gen_cookie(XfwGlobalCtx *ctx, struct tcphdr *th, XfwTCPOpts *opts)
 	return bpf_tcp_raw_gen_syncookie_ipv6(iph, &c.th, tcp_len);
 }
 
+/**
+ * Count every rejection independently of incident logging.
+ */
+static __always_inline int
+tcp_synproxy_drop(const XfwGlobalCtx *ctx)
+{
+	count_traffic_stat(ctx, XFW_SYNPROXY_FAILED);
+	return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+}
+
 static __always_inline int
 tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 {
@@ -232,12 +242,13 @@ tcp_synproxy_ack_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 	if (r >= 0)
 		return tcp_flow_conn_ingress_filter(ctx, TCP_FLOW_EVENT_NORMAL);
 	if (r != -ENOENT || tcp_segment_len(ctx, th) < 0)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+		return tcp_synproxy_drop(ctx);
 
 	r = tcp_cookie_check(ctx, th);
-	if (r)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED,
-					 "Invalid cookie, retcode=%d", r);
+	if (r) {
+		XFW_CTX_DBG("Invalid cookie, retcode=%d", r);
+		return tcp_synproxy_drop(ctx);
+	}
 
 	count_traffic_stat(ctx, XFW_SYNPROXY_RECEIVED);
 	tcp_flow_conn_add(ctx);
@@ -249,25 +260,34 @@ static __always_inline int
 tcp_synproxy_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 {
 	int r = tcp_synproxy_conn_lookup(ctx, th);
-	if (r >= XFW_CT_FIN_WAIT && r <= XFW_CT_CLOSE)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED,
-					 "TCP SYN on closing connection");
+	/*
+	 * In difference with the Linux SYN proxy, we drop SYNs if there is a
+	 * half-closed TCP connection with the same 5-tuple. Linux connection
+	 * tracking can not handle multiple connections with the same 5-tuples
+	 * and different TCP sequence numbers, so challenging an ingress SYN
+	 * and passing it to the Linux connection tracking would remove the
+	 * half-closing connection or create an ambiguity.
+	 */
+	if (r >= XFW_CT_FIN_WAIT && r <= XFW_CT_CLOSE) {
+		XFW_CTX_DBG("TCP SYN on closing connection");
+		return tcp_synproxy_drop(ctx);
+	}
 	if (r >= 0)
 		return XFW_CTX_CONTINUE;
 	if (r != -ENOENT || tcp_segment_len(ctx, th) != th->doff * 4)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+		return tcp_synproxy_drop(ctx);
 
 	XfwTCPOpts opts = {0};
 	int64_t cookie = tcp_synproxy_gen_cookie(ctx, th, &opts);
 	if (cookie < 0)
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+		return tcp_synproxy_drop(ctx);
 
 	const uint16_t mss = ctx->ipver == bpf_htons(ETH_P_IP)
 			     ? XFW_SYNPROXY_MSS4
 			     : XFW_SYNPROXY_MSS6;
 	/* Keep the receive window closed until the backend handshake completes. */
 	if (tcp_cookie_make_synack(ctx, th, (uint32_t)cookie, mss, 0, &opts))
-		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_SYNPROXY_FAILED);
+		return tcp_synproxy_drop(ctx);
 
 	return MAKE_XDP_TX(ctx, XFW_SYNPROXY_GENERATED);
 }

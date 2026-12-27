@@ -74,7 +74,7 @@ pair, even when you run plain `pytest`.
 | `pytest -c profiles/host.veth.ini` | Adds `clickhouse` and `skip_on_veth` to the default exclusions. |
 | `pytest -c profiles/host.veth.fast.ini --xfw-use-rule-reset` | Also excludes `not_in_fast_mode`. The flag enables rule resets between tests. |
 | `pytest -c profiles/host.tfw_logger.ini` | Runs only tests marked `clickhouse`. |
-| `pytest -c profiles/host.gate.short.ini` | Selects self-checks, TCP flow filtering, and destination rule tests for the gateway topology. |
+| `pytest -c profiles/host.gate.short.ini` | Selects self-checks, TCP flow filtering, short SYN proxy tests, and destination rules on the gateway topology. |
 
 Use `pytest -c profiles/host.veth.ini --collect-only` to preview the selected
 tests. See [Run Different Configurations](#run-different-configurations) for
@@ -446,8 +446,20 @@ pytest -c=profiles/host.gate.short.ini
 pytest -c=profiles/host.gate.long.ini
 ```
 
-Short - for PR, just the most crucial
-Long - for daily
+The short profile runs the gateway checks for pull requests. The long profile
+also runs the SYN proxy tests that wait for conntrack entries and the
+120-second cookie grace period to expire.
+
+With the same `.gate.env` configuration, run only the IPv4 and IPv6 SYN proxy
+tests and then check the ClickHouse incident records separately.
+
+```bash
+pytest -c profiles/host.gate.long.ini tests/test_tcp_synproxy.py
+pytest -c profiles/host.gate.long.ini -m clickhouse tests/test_tcp_synproxy.py
+```
+
+These tests use the routed veth gateway in normal mode. They reuse five
+client ports per address family and leave conntrack timeouts unchanged.
 
 ### Host + DDoS
 Run tests from pcap files and verify XFW configs to prevent DDoS simulating
