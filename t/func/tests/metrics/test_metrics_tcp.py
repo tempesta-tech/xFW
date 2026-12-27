@@ -2,28 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import asyncio
 import random
-from typing import AsyncGenerator
 
 import pytest
 from scapy.layers.inet import TCP
 
 from framework.metrics import PrometheusMetricsDiff
 
-
-@pytest.fixture(scope="module", autouse=True)
-async def xfw_scrubbing(xfw_global, xfw_use_rule_reset) -> AsyncGenerator[None, None]:
-    if xfw_global.deployment_mode == "scrubbing":
-        yield
-        return
-
-    original_mode = xfw_global.deployment_mode
-    xfw_global.deployment_mode = "scrubbing"
-    await xfw_global.restart()
-
-    yield
-
-    xfw_global.deployment_mode = original_mode
-    await xfw_global.stop_or_reset(xfw_use_rule_reset)
+pytestmark = pytest.mark.usefixtures("xfw_scrubbing")
 
 
 def get_expected_tcp_metrics(packets_n: int, ip_version: str) -> PrometheusMetricsDiff:
@@ -81,12 +66,11 @@ async def test_tcp_metrics(
         await asyncio.gather(*[tcp_raw_server.receive_packet() for _ in range(packets_n * 5)])
 
 
-@pytest.mark.skip_on_veth
 async def test_tcp_syn_drop_blocked(
-    xfw_scrubbing,
     metric_analyzer,
     ip_version,
     xfw,
+    veth_cpu_affinity,  # The late SYN must find the initial SYN's per-CPU state.
     tcp_raw_client,
     tcp_raw_server,
     client_cloner,
@@ -136,12 +120,11 @@ async def test_tcp_syn_drop_blocked(
         assert await tcp_raw_server.receive_block()
 
 
-@pytest.mark.skip_on_veth
 async def test_tcp_syn_drop_passed(
-    xfw_scrubbing,
     metric_analyzer,
     ip_version,
     xfw,
+    veth_cpu_affinity,  # The valid retry must find the initial SYN's per-CPU state.
     tcp_raw_client,
     tcp_raw_server,
     client_cloner,

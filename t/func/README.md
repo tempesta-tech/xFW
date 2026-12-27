@@ -55,6 +55,31 @@ source .venv/bin/activate
 pytest -s -vvv
 ```
 
+### Test profiles
+
+From `t/func`, **`pytest` and `pytest -s -vvv` use [pytest.ini](pytest.ini) by
+default**. The default configuration excludes tests marked `prepare_network`,
+`nic_e1000_warmup`, `only_in_gate_mode`, `long`, or `ddos_simulating`.
+It still selects tests marked `clickhouse` or `skip_on_veth`.
+
+The [profiles/](profiles/) directory contains alternative pytest configuration
+files. Select one with `-c`. Each profile uses pytest markers to select tests,
+and the short gateway and NAT profiles also limit which files pytest collects.
+The framework reads the network topology separately from [config.py](config.py),
+environment variables, and `.env`. The default topology is host mode with a veth
+pair, even when you run plain `pytest`.
+
+| Command | Test selection |
+|---|---|
+| `pytest -c profiles/host.veth.ini` | Adds `clickhouse` and `skip_on_veth` to the default exclusions. |
+| `pytest -c profiles/host.veth.fast.ini --xfw-use-rule-reset` | Also excludes `not_in_fast_mode`. The flag enables rule resets between tests. |
+| `pytest -c profiles/host.tfw_logger.ini` | Runs only tests marked `clickhouse`. |
+| `pytest -c profiles/host.gate.short.ini` | Selects self-checks, TCP flow filtering, and destination rule tests for the gateway topology. |
+
+Use `pytest -c profiles/host.veth.ini --collect-only` to preview the selected
+tests. See [Run Different Configurations](#run-different-configurations) for
+the network setup each profile needs.
+
 ### Run tests options
 
 Add tests output
@@ -372,7 +397,7 @@ ip link set e1000 mtu 9000
 ## Run Different Configurations
 
 ### Host Mode + Veth
-The default test profile creates a veth pair and a network namespace. The
+The default network setup creates a veth pair and a network namespace. The
 running kernel needs `CONFIG_NET_NS=y` and `CONFIG_VETH=y` or `CONFIG_VETH=m`
 with the matching `veth` module installed. On Ubuntu you can check the running
 kernel's configuration with `grep`.
@@ -381,13 +406,14 @@ kernel's configuration with `grep`.
 grep -E 'CONFIG_(NET_NS|VETH)[= ]' "/boot/config-$(uname -r)"
 ```
 
-Run either command from `t/func`.
+Run the veth profile from `t/func`.
 
 ```bash
-pytest
-# or
 pytest -c profiles/host.veth.ini
 ```
+
+SYN-drop tests pin the sending thread to one CPU so retransmissions use the
+same per-CPU state. The fixture restores the original affinity after each test.
 
 ### Host Mode + TFW Logger
 The tests require the Clickhouse to be started. The default configuration uses default Clickhouse Settings.
@@ -408,7 +434,7 @@ client_interface=xfwc0
 ```
 Then run
 ```bash
-pytest -c=profiles/host.veth.ini
+pytest -c profiles/host.virtio.ini
 ```
 
 ### Gate Mode (Forwarding) + Veth
@@ -462,7 +488,8 @@ How to run Normal mode (default):
 pytest
 ```
 
-How to run Fast mode:
+Run Fast mode on veth with the profile that excludes incompatible tests.
+
 ```bash
-pytest --xfw-use-rule-reset
+pytest -c profiles/host.veth.fast.ini --xfw-use-rule-reset
 ```

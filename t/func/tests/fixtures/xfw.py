@@ -45,6 +45,23 @@ async def xfw_global(
     await xfw.stop()
 
 
+@pytest.fixture(scope="module")
+async def xfw_scrubbing(xfw_global: XFW) -> AsyncGenerator[None, None]:
+    original_mode = xfw_global.deployment_mode
+    if original_mode == "scrubbing":
+        yield
+        return
+
+    xfw_global.deployment_mode = "scrubbing"
+    try:
+        await xfw_global.restart()
+        yield
+    finally:
+        # A rule reset in fast mode cannot change the loaded deployment mode.
+        xfw_global.deployment_mode = original_mode
+        await xfw_global.stop()
+
+
 @pytest.fixture(scope="session")
 def xfw_syncookie_config(xfw_global) -> str:
     return f"""{{

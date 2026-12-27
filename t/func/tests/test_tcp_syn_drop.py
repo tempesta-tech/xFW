@@ -16,23 +16,9 @@ from framework.asyn import (
 )
 from framework.fabrics import client_fabric
 from framework.metrics import PrometheusMetricsDiff
-from framework.xfw import XFW
+from framework.xfw import XFW, XfwMode
 
-
-@pytest.fixture(scope="module", autouse=True)
-async def xfw_scrubbing(xfw_global, xfw_use_rule_reset) -> AsyncGenerator[None, None]:
-    if xfw_global.deployment_mode == "scrubbing":
-        yield
-        return
-
-    original_mode = xfw_global.deployment_mode
-    xfw_global.deployment_mode = "scrubbing"
-    await xfw_global.restart()
-
-    yield
-
-    xfw_global.deployment_mode = original_mode
-    await xfw_global.stop_or_reset(xfw_use_rule_reset)
+pytestmark = pytest.mark.usefixtures("xfw_scrubbing")
 
 
 class TcpRawSynDropClient(TcpRawClient):
@@ -90,7 +76,8 @@ async def tcp_ip6_raw_syn_drop_client(
 
 
 @pytest.fixture
-def tcp_syn_drop_client(request, ip_version) -> TcpRawSynDropClient:
+def tcp_syn_drop_client(request, ip_version, veth_cpu_affinity) -> TcpRawSynDropClient:
+    # SYN drop keeps per-CPU state, so retries must reach the CPU that saw the first SYN.
     return request.getfixturevalue(f"tcp_{ip_version}_raw_syn_drop_client")
 
 
@@ -139,7 +126,6 @@ async def complete_initial_syn_validation(
     assert server.has_flag(received, "S")
 
 
-@pytest.mark.skip_on_veth
 async def test_syn_drop_deleted_by_patch(
     xfw: XFW,
     tcp_raw_server: TcpRawServer,
@@ -159,7 +145,6 @@ async def test_syn_drop_deleted_by_patch(
     await expect_synack(tcp_syn_drop_client, tcp_raw_server)
 
 
-@pytest.mark.skip_on_veth
 async def test_second_syn_before_min_delay_blocks_tuple(
     xfw: XFW,
     tcp_raw_server: TcpRawServer,
@@ -182,13 +167,14 @@ async def test_second_syn_before_min_delay_blocks_tuple(
 
     packet = syn_packet(seq)
 
-    # First SYN: stage 1 + DROP.
+    # Measure from the first send. Waiting for the drop can consume part of
+    # min_delay while the raw socket filters unrelated packets.
+    loop = asyncio.get_running_loop()
+    retry_at = loop.time() + min_delay / 1000 - 0.2
     await tcp_syn_drop_client.send_packet(packet)
     assert await tcp_raw_server.receive_block()
 
-    # Too early.
-    await asyncio.sleep(min_delay / 1000 - 0.2)
-
+    await asyncio.sleep(max(0, retry_at - loop.time()))
     await tcp_syn_drop_client.send_packet(packet)
     assert await tcp_raw_server.receive_block()
 
@@ -202,7 +188,6 @@ async def test_second_syn_before_min_delay_blocks_tuple(
     assert await tcp_raw_server.receive_block()
 
 
-@pytest.mark.skip_on_veth
 async def test_second_syn_after_max_delay_blocks_tuple(
     xfw: XFW,
     tcp_raw_server: TcpRawServer,
@@ -244,7 +229,6 @@ async def test_second_syn_after_max_delay_blocks_tuple(
     assert await tcp_raw_server.receive_block()
 
 
-@pytest.mark.skip_on_veth
 async def test_retry_count_blocks_following_syns(
     xfw: XFW,
     tcp_syn_drop_client: TcpRawClient,
@@ -296,7 +280,6 @@ async def test_retry_count_blocks_following_syns(
     assert await tcp_raw_server.receive_block()
 
 
-@pytest.mark.skip_on_veth
 async def test_finite_block_timeout_restarts_validation(
     xfw: XFW,
     tcp_syn_drop_client: TcpRawClient,
@@ -375,7 +358,6 @@ async def test_finite_block_timeout_restarts_validation(
     assert tcp_raw_server.has_flag(received, "S")
 
 
-@pytest.mark.skip_on_veth
 async def test_retry_max_delay_exponential_backoff(
     xfw: XFW,
     tcp_syn_drop_client: TcpRawClient,
@@ -419,7 +401,6 @@ async def test_retry_max_delay_exponential_backoff(
     assert tcp_raw_server.has_flag(received, "S")
 
 
-@pytest.mark.skip_on_veth
 async def test_dst_rules_with_tcp_syn_drop_enabled(
     xfw: XFW,
     ip_version: str,
@@ -461,20 +442,23 @@ async def test_dst_rules_with_tcp_syn_drop_enabled(
     assert await tcp_raw_server.receive_block()
 
 
-@pytest.mark.skip_on_veth
 async def test_syn_ratelimit_with_syn_drop(
     xfw: XFW,
     tcp_syn_drop_client: TcpRawClient,
     tcp_raw_server: TcpRawServer,
     start_tcp_raw_server_and_raw_clients,
+    metric_analyzer,
 ):
     min_delay = 1
     max_delay = 5000
     seq = random.randrange(1, 2**31)
 
+    # The sliding window rounds the previous packet count down at rollover.
+    # Limit bytes too, so two recent SYNs still leave too little room for a third.
+    syn_bytes = 58 if tcp_syn_drop_client.is_ip4 else 78
     await xfw.rules_set(f"""
         xfw {{
-            ratelimit=test pps=2 bps=1000000;
+            ratelimit=test pps=2 bps={2 * syn_bytes};
 
             tcp_flags syn : ratelimit=test;
 
@@ -486,68 +470,38 @@ async def test_syn_ratelimit_with_syn_drop(
         }}
     """)
 
-    packet = TCP(
-        flags="S",
-        seq=seq,
-        window=64240,
-        options=(("MSS", 1460),),
-    )
+    packet = syn_packet(seq)
+    # In evaluation mode the server sees even rate-limited SYNs. Check that
+    # the retransmission never reached the SYN-drop decision counters.
+    async with metric_analyzer.expected_metrics_diff(
+        xfw,
+        PrometheusMetricsDiff(xfw_syn_drop_passed_packets=0, xfw_syn_drop_blocked_packets=0),
+    ):
+        await tcp_syn_drop_client.send_packet(packet)
+        assert await tcp_raw_server.receive_block()
 
-    #
-    # First SYN passes the SYN rate limiter and reaches tcp_syn_drop.
-    # tcp_syn_drop records the tuple and deliberately drops this SYN.
-    #
-    await tcp_syn_drop_client.send_packet(packet)
-    assert await tcp_raw_server.receive_block()
+        # Consume the remaining budget with a different stage 1 key.
+        await tcp_syn_drop_client.send_packet(syn_packet(seq + 1))
+        if xfw.xfw_mode == XfwMode.evaluate:
+            filler = await tcp_raw_server.receive_packet()
+            assert filler is not None and filler.seq == seq + 1
 
-    #
-    # Consume the second SYN allowed by the rate limit using a different
-    # TCP tuple. This must not affect the stage 1 tcp_syn_drop entry above.
-    # (ratelimit is not accuracy, so we need to send several SYNs to be sure
-    #  that it will be exhausted).
-    #
-    fillers = [
-        TCP(
-            flags="S",
-            seq=seq + i + 1,
-            window=64240,
-            options=(("MSS", 1460),),
-        )
-        for i in range(3)
-    ]
+        await asyncio.sleep(0.005)
+        await tcp_syn_drop_client.send_packet(packet)
+        assert await tcp_raw_server.receive_block()
 
-    await asyncio.gather(*(tcp_syn_drop_client.send_packet(packet) for packet in fillers))
-
-    #
-    # Send the retransmission while the SYN rate limit is still exhausted.
-    # It must be dropped by tcp_flags before tcp_syn_drop sees it.
-    #
-    await asyncio.sleep(0.005)
-
-    await tcp_syn_drop_client.send_packet(packet)
-    assert await tcp_raw_server.receive_block()
-
-    #
-    # Wait for the rate limiter to fully recover. The rate limiter uses two
-    # adjacent fixed windows to approximate a sliding window, so an event may
-    # contribute through the previous-window bucket for up to two window
-    # lengths, depending on where it occurred relative to a window boundary.
-    # Waiting for two full windows guarantees that the first SYN no longer
-    # contributes to the rate estimate.
-    #
-    # Since the previous SYN was dropped before tcp_syn_drop, the original
-    # stage 1 entry must still be present. The same retransmission can now pass
-    # the rate limiter and be validated by tcp_syn_drop.
-    #
+    # After the limiter recovers, the original stage 1 key must still be valid.
     await asyncio.sleep(2.0)
+    async with metric_analyzer.expected_metrics_diff(
+        xfw, PrometheusMetricsDiff(xfw_syn_drop_passed_packets=1)
+    ):
+        await tcp_syn_drop_client.send_packet(packet)
+        received = await tcp_raw_server.receive_packet()
+        assert received is not None
+        assert received.seq == seq
+        assert tcp_raw_server.has_flag(received, "S")
 
-    await tcp_syn_drop_client.send_packet(packet)
-    received = await tcp_raw_server.receive_packet()
-    assert received is not None
-    assert tcp_raw_server.has_flag(received, "S")
 
-
-@pytest.mark.skip_on_veth
 async def test_syn_drop_flood_concurrency(
     xfw: XFW,
     tcp_syn_drop_client: TcpRawClient,
@@ -568,38 +522,58 @@ async def test_syn_drop_flood_concurrency(
         }}
     """)
 
-    async def send_single_spoofed_syn():
-        await tcp_syn_drop_client.send_packet(syn_packet(random.getrandbits(32)))
-
     legit_packets_n = 3
     flood_pps = 100
     flood_duration = 5
-    legit_packets = [syn_packet(seq=random.getrandbits(32)) for _ in range(legit_packets_n)]
-    legit_tasks = []
+    flood_limit = flood_pps * flood_duration
+    # Only the three legitimate SYNs should have matching retransmissions.
+    sequences = iter(random.sample(range(1, 2**32), flood_limit + legit_packets_n))
+    legit_packets = [syn_packet(next(sequences)) for _ in range(legit_packets_n)]
+
+    async def send_single_spoofed_syn():
+        await tcp_syn_drop_client.send_packet(syn_packet(next(sequences)))
+
+    async def receive_legit_syns():
+        # One reader owns the socket. Evaluation mode also delivers background SYNs.
+        pending = {packet.seq for packet in legit_packets}
+        while pending:
+            received = await tcp_raw_server.receive_packet()
+            assert received is not None, f"Missing SYNs with sequence numbers {pending}"
+            if received.seq in pending:
+                assert received.flags == "S"
+                pending.remove(received.seq)
 
     async with metric_analyzer.expected_metrics_diff(
         xfw=xfw,
         expected_metrics=PrometheusMetricsDiff(
-            xfw_syn_packets=[flood_pps, flood_duration * flood_pps],
+            xfw_syn_packets=[flood_pps + 2 * legit_packets_n, flood_limit + 2 * legit_packets_n],
+            xfw_syn_drop_passed_packets=legit_packets_n,
             xfw_passed_downstream_ingress_packets=[legit_packets_n, legit_packets_n * 2],
         ),
     ):
-        flood_task = tcp_syn_drop_client.generate_traffic(
-            messages_pps=flood_pps,
-            duration=flood_duration,
-            function=send_single_spoofed_syn,
-        )
-
-        await asyncio.sleep(0.1)
-
-        for packet in legit_packets:
-            legit_tasks.append(
-                complete_initial_syn_validation(
-                    tcp_syn_drop_client, tcp_raw_server, packet, min_delay=100
+        async with asyncio.TaskGroup() as tasks:
+            flood_task = tasks.create_task(
+                tcp_syn_drop_client.generate_traffic(
+                    messages_pps=flood_pps,
+                    duration=flood_duration,
+                    function=send_single_spoofed_syn,
                 )
             )
+            await asyncio.sleep(0.1)
 
-        result = await asyncio.gather(*legit_tasks, return_exceptions=True)
-        await flood_task
+            for packet in legit_packets:
+                await tcp_syn_drop_client.send_packet(packet)
+            if xfw.xfw_mode == XfwMode.evaluate:
+                await receive_legit_syns()
+            else:
+                assert await tcp_raw_server.receive_block()
 
-    assert all(res is None for res in result), f"Errors for legitim clients: {result}."
+            await asyncio.sleep(0.1)
+            for packet in legit_packets:
+                await tcp_syn_drop_client.send_packet(packet)
+            await receive_legit_syns()
+            assert not flood_task.done(), "Background traffic ended before SYN validation"
+
+        for result in flood_task.result():
+            if isinstance(result, BaseException):
+                raise result
