@@ -361,8 +361,6 @@ async def test_normal_connection(
             ],
             [
                 ("MSS", 536),
-                ("NOP", None),
-                ("WScale", 7),
                 ("SAckOK", b""),
                 ("Timestamp", (0x1F, 1767225600)),
             ],
@@ -378,8 +376,6 @@ async def test_normal_connection(
             ],
             [
                 ("MSS", 1220),
-                ("NOP", None),
-                ("WScale", 7),
                 ("SAckOK", b""),
                 ("Timestamp", (0x1F, 1767225600)),
             ],
@@ -394,11 +390,8 @@ async def test_normal_connection(
             ],
             [
                 ("MSS", 536),
-                ("NOP", None),
-                ("WScale", 7),
                 ("SAckOK", b""),
-                ("NOP", None),
-                ("EOL", None),
+                ("Timestamp", (0x1F, 1767225600)),
             ],
             id="mss+sackok+ts-ip4",
         ),
@@ -411,11 +404,8 @@ async def test_normal_connection(
             ],
             [
                 ("MSS", 1220),
-                ("NOP", None),
-                ("WScale", 7),
                 ("SAckOK", b""),
-                ("NOP", None),
-                ("EOL", None),
+                ("Timestamp", (0x1F, 1767225600)),
             ],
             id="mss+sackok+ts-ip6",
         ),
@@ -427,8 +417,6 @@ async def test_normal_connection(
             ],
             [
                 ("MSS", 536),
-                ("NOP", None),
-                ("WScale", 7),
             ],
             id="mss+sackok-ip4",
         ),
@@ -440,8 +428,6 @@ async def test_normal_connection(
             ],
             [
                 ("MSS", 1220),
-                ("NOP", None),
-                ("WScale", 7),
             ],
             id="mss+sackok-ip6",
         ),

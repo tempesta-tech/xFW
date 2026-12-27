@@ -44,6 +44,22 @@ def config() -> ConfigSettings:
     return target_config_class()
 
 
+@pytest.fixture
+def veth_cpu_affinity(config: ConfigSettings):
+    """Pin the sending thread to one CPU for the duration of a veth test."""
+    if config.network_type == NetworkType.nic:
+        yield
+        return
+
+    # Veth can run XDP on the sender's CPU.
+    affinity = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, {min(affinity)})
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, affinity)
+
+
 @pytest.fixture(scope="session")
 def logging_level(config) -> int:
     root_logger = logging.getLogger()

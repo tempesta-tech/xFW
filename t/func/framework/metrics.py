@@ -381,6 +381,8 @@ class BaseDiffMetrics(BaseMetrics, ABC):
         is `None` (or left unspecified, falling back to the default `None`),
         the validation for that specific field is **skipped**.
         """
+        # Parametrized tests can reuse the same expectations across IP versions.
+        self.invalid_metrics.clear()
         for f in fields(self):
             expected_metric = getattr(self, f.name)
             if not isinstance(expected_metric, BaseSingleMetric):
@@ -494,8 +496,14 @@ class MetricsAnalyzer:
         expected_metrics.compare(expected_metrics.diff_metrics)
 
         invalid_metrics = expected_metrics.invalid_metrics
-        if strict:
-            assert len(invalid_metrics) == 0, f"Some metrics are different: {invalid_metrics}"
+        if strict and invalid_metrics:
+            details = "\n".join(
+                f"{m.name}: before={getattr(metrics_before, m.name).value}, "
+                f"after={getattr(metrics_after, m.name).value}, "
+                f"delta={m.value}, expected={m.expected}"
+                for m in invalid_metrics
+            )
+            raise AssertionError(f"Unexpected metric changes:\n{details}")
 
     @asynccontextmanager
     async def track_clickhouse_metric(
