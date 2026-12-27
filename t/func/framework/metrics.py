@@ -153,6 +153,7 @@ class ClickhouseSingleMetric:
     blocked_by_dns_anomaly_invalid_ttl_in_dns_answer = 1 << 46
     blocked_by_tcp_syn_drop_blocked = 1 << 47
     blocked_by_tcp_syn_drop_cpu_affinity_error = 1 << 48
+    blocked_by_tcp_synproxy = 1 << 49
 
 
 @dataclass
@@ -268,6 +269,8 @@ class PrometheusMetrics(BaseMetrics, Generic[T_Packets, T_Bytes]):
     xfw_synproxy_generated_bytes: T_Bytes = None
     xfw_synproxy_received_packets: T_Packets = None
     xfw_synproxy_received_bytes: T_Bytes = None
+    xfw_synproxy_failed_packets: T_Packets = None
+    xfw_synproxy_failed_bytes: T_Bytes = None
     xfw_supported_protocol_ingress_packets: T_Packets = None
     xfw_supported_protocol_ingress_bytes: T_Bytes = None
     xfw_metadata_creation_failed_packets: T_Packets = None
