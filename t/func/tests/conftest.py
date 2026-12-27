@@ -40,6 +40,7 @@ def pytest_configure(config):
         "skip_on_e1000: Skip the test running on e1000 NIC",
         "skip_on_virtio: Skip the test running on virtio",
         "only_in_gate_mode: Tests are allowed only in Gate Mode",
+        "standalone_gateway: Direct run of gateway-only tests with the default profile",
         "fail_in_gate_mode: Test does not work XFW Gateway Mode",
         "clickhouse: Tests require Clickhouse to be installed. Test cases are running not on all network configurations",
         "long: Test takes too much time to be launched locally usually. However it should be run on CI.",
@@ -72,15 +73,21 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("xfw_mode_param", modes)
 
 
-def pytest_collection_modifyitems(config, items):
-    """
-    Deselect tests whose 'xfw_mode' marker conflicts with '--xfw-mode'.
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(session, config, items):
+    # Set the session marker before pytest applies the default -m filter.
+    # One session shares a network, so never switch a mixed suite to gateway mode.
+    if (
+        config.inipath == config.rootpath / "pytest.ini"
+        and items
+        and all(
+            session.isinitpath(item.path) and item.get_closest_marker("only_in_gate_mode")
+            for item in items
+        )
+    ):
+        session.add_marker(pytest.mark.standalone_gateway)
 
-    If no CLI mode is specified, leave all collected tests selected.
-    Otherwise, retain tests without the marker or with a matching mode,
-    remove incompatible tests from 'items' in place, and notify pytest
-    via 'pytest_deselected' so they are reported as deselected.
-    """
+    # Deselect tests whose xfw_mode marker conflicts with --xfw-mode.
     cli_mode = config.getoption("--xfw-mode")
     if cli_mode is None:
         return

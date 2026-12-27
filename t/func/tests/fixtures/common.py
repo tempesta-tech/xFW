@@ -26,9 +26,13 @@ def event_loop(event_loop_policy: asyncio.AbstractEventLoopPolicy) -> asyncio.Ab
 
 
 @pytest.fixture(scope="session")
-def config() -> ConfigSettings:
+def config(request: pytest.FixtureRequest) -> ConfigSettings:
     settings = ConfigSettings.model_validate_json("{}")
     net_type = settings.network_type
+    if request.session.get_closest_marker("standalone_gateway"):
+        if "network_type" in settings.model_fields_set and net_type != NetworkType.veth_gate:
+            pytest.skip("Gateway tests require network_type=1. Check .env and the environment.")
+        net_type = NetworkType.veth_gate
 
     config_mapping = {
         NetworkType.veth: VethConfigSettings,

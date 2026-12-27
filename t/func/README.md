@@ -58,7 +58,7 @@ pytest -s -vvv
 ### Test profiles
 
 From `t/func`, **`pytest` and `pytest -s -vvv` use [pytest.ini](pytest.ini) by
-default**. The default configuration excludes tests marked `prepare_network`,
+default**. A full run excludes tests marked `prepare_network`,
 `nic_e1000_warmup`, `only_in_gate_mode`, `long`, or `ddos_simulating`.
 It still selects tests marked `clickhouse` or `skip_on_veth`.
 
@@ -67,7 +67,11 @@ files. Select one with `-c`. Each profile uses pytest markers to select tests,
 and the short gateway and NAT profiles also limit which files pytest collects.
 The framework reads the network topology separately from [config.py](config.py),
 environment variables, and `.env`. The default topology is host mode with a veth
-pair, even when you run plain `pytest`.
+pair.
+
+If every test you run by file or node ID requires gateway mode, the default
+profile uses the routed veth gateway and includes long tests. An explicit
+`network_type` other than `1` in the environment or `.env` skips this run.
 
 | Command | Test selection |
 |---|---|
@@ -438,7 +442,15 @@ pytest -c profiles/host.virtio.ini
 ```
 
 ### Gate Mode (Forwarding) + Veth
-Turn on forwarding on the server and use XFW to filtering routing traffic
+
+Run all SYN proxy tests, including the ClickHouse checks, without copying
+`.gate.env` to `.env`.
+
+```bash
+pytest -s -vvv tests/test_tcp_synproxy.py
+```
+
+For the full gateway suite, select the gateway topology and a profile.
 
 ```bash
 cp .gate.env .env
