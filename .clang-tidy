@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: © 2026 Tempesta Technologies, Inc.
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+Checks: >
+  -*,
+  clang-analyzer-core.DivideZero,
+  clang-analyzer-core.uninitialized.*,
+  bugprone-sizeof-expression,
+  bugprone-use-after-move,
+  performance-unnecessary-value-param
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*'
+ExcludeHeaderFilterRegex: '(^|/)(BUILD|fw)/'
