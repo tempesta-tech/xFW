@@ -15,6 +15,8 @@
 
 #include <boost/asio/ip/address.hpp>
 
+#include "../../bpf_uapi/limits.h"
+
 #include "config_defaults.hh"
 #include "defaults_section.hh"
 #include "ip_proto_section.hh"
@@ -292,13 +294,14 @@ protected:
 		{}
 
 	private:
-		bool process_attributes() override { return false; }
+		bool process_attributes() override;
 		std::pair<bool, std::shared_ptr<LineConsumer>> process_body() override
 		{
 			throw Except("tcp_synproxy does not accept a rule body");
 		}
 		void commit() override;
-		XfwConf	&conf_;
+		XfwConf			&conf_;
+		std::optional<uint32_t>	wscale_;
 	};
 
 	class RatelimitSection final: public Section
@@ -634,6 +637,21 @@ read_port(std::string_view lv)
 	return port;
 }
 
+bool
+XfwSection::TcpSynproxySection::process_attributes()
+{
+	auto name = peek_until_delimeters();
+	if (name != "wscale")
+		return false;
+
+	wscale_ = consume_typed_assignment<uint32_t>(name);
+	if (*wscale_ > XFW_MAX_TCP_WSCALE)
+		throw Except("tcp_synproxy: 'wscale' must be <= {}",
+			     XFW_MAX_TCP_WSCALE);
+
+	return true;
+}
+
 void
 XfwSection::TcpSynproxySection::commit()
 {
@@ -647,6 +665,7 @@ XfwSection::TcpSynproxySection::commit()
 		throw Except("Operation '{}' is not allowed with tcp_synproxy",
 			     EditProcessor::to_string(*operation));
 	conf_.flags_.set(operation ? Opt::TCP_SYNPROXY_OFF : Opt::TCP_SYNPROXY_ON);
+	conf_.synproxy_wscale_ = wscale_.value_or(DEFAULT_SYNPROXY_WSCALE);
 }
 
 std::optional<uint16_t>

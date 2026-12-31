@@ -179,7 +179,8 @@ serialize(flatbuffers::grpc::MessageBuilder &builder, const XfwConf &xfw)
 			    xfw.icmp_rules_.empty() ? 0 : builder.CreateVector(icmp_rules),
 			    xfw.ratelimits_.empty() ? 0 : builder.CreateVector(ratelimits),
 			    xfw.defaults_.empty() ? 0 : builder.CreateVector(defaults),
-			    xfw.tcp_anomaly_.has_value() ? tcp_anomaly : 0);
+			    xfw.tcp_anomaly_.has_value() ? tcp_anomaly : 0,
+			    xfw.synproxy_wscale_);
 }
 
 flatbuffers::grpc::Message<TempestaRPC::Request>

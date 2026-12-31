@@ -54,6 +54,8 @@ public:
 	{
 		uint64_t	passive_timer_sec_ = 1;
 		uint64_t	flood_timer_sec_ = 1;
+		// Linux receive window scale, see Xfw::set_config().
+		uint8_t		wscale_ = 0;
 	};
 
 	struct TcpSynDropFilter {
@@ -292,6 +294,8 @@ public:
 	std::optional<SynCookieFilter>	syncookie_filter_;
 	std::optional<TcpSynDropFilter> tcp_syn_drop_filter_;
 	bool				synproxy_enabled_ = false;
+	// An update without tcp_synproxy keeps the scale stored in the BPF map.
+	std::optional<uint8_t>		synproxy_wscale_;
 	std::optional<TcpFlagFilter>	tcp_syn_flag_filter_;
 	std::optional<TcpFlagFilter>	tcp_rst_flag_filter_;
 	TcpAnomalyFilter		anomaly_filter_;

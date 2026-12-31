@@ -10,6 +10,8 @@
 #include "../xfw_update_error.hh"
 
 #include <bpf/bpf.h>
+#include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <unistd.h>
@@ -28,6 +30,29 @@ readline(const char *path)
 	fs >> r;
 
 	return r;
+}
+
+/**
+ * The receive window scale which Linux selects for a connection accepted by
+ * a listening socket with default settings, see tcp_select_initial_window().
+ * A socket with SO_RCVBUF or TCP_WINDOW_CLAMP set and a route with the window
+ * metric can get a smaller scale.
+ */
+uint8_t
+linux_rcv_wscale()
+{
+	std::ifstream fs{"/proc/sys/net/ipv4/tcp_rmem"};
+	uint32_t tcp_rmem[3]; // min, default and max
+
+	if (!(fs >> tcp_rmem[0] >> tcp_rmem[1] >> tcp_rmem[2]))
+		throw UpdateError("Unable to read net.ipv4.tcp_rmem");
+
+	const uint32_t space = std::max(
+		tcp_rmem[2], readline<uint32_t>("/proc/sys/net/core/rmem_max"));
+	// ilog2() of the largest possible window, zero space gives no scaling.
+	const int wscale = std::bit_width(space) - 1 - 15;
+
+	return std::clamp(wscale, 0, XFW_MAX_TCP_WSCALE);
 }
 
 bool
@@ -144,6 +169,14 @@ Xfw::set_config(XfwConfig &&config)
 		if (!readline<int>("/proc/sys/net/ipv4/tcp_syncookies"))
 			throw UpdateError("Enable net.ipv4.tcp_syncookies before "
 					  "using the SYN-cookie filter");
+		if (readline<int>("/proc/sys/net/ipv4/tcp_timestamps") != 2)
+			throw UpdateError("Set net.ipv4.tcp_timestamps=2 before "
+					  "using the SYN-cookie filter");
+		/*
+		 * Linux recomputes its window scale when it accepts a cookie
+		 * ACK and can not learn the scale advertised in our SYN-ACK.
+		 */
+		config.syncookie_filter_->wscale_ = linux_rcv_wscale();
 	}
 
 	if (config.tcp_syn_drop_filter_.has_value()

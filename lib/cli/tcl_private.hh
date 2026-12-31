@@ -324,6 +324,8 @@ public:
 	std::vector<IcmpRule>		icmp_rules_;
 	std::vector<DefaultAction>	defaults_;
 	std::optional<TcpAnomalyRule>	tcp_anomaly_;
+	// Used with TCP_SYNPROXY_ON only.
+	uint8_t				synproxy_wscale_ = 0;
 
 public:
 	XfwConf()

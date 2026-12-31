@@ -72,7 +72,8 @@ def xfw_syncookie_config(xfw_global) -> str:
         "verbose": true,
         "mgr-args": "--listen {xfw_global.ipv4} --port {xfw_global.port}",
         "sysctl-tcp-max-syn-backlog": 1,
-        "sysctl-tcp-syncookies": 2
+        "sysctl-tcp-syncookies": 2,
+        "sysctl-tcp-timestamps": 2
         }}"""
 
 

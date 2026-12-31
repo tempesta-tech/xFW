@@ -24,3 +24,7 @@ static constexpr uint64_t TCP_SYN_DROP_DEFAULT_BLOCK_TIMEOUT_MS = 0;
  */
 static constexpr uint32_t DEFAULT_PASSIVE_TIMER_SEC = 0;
 static constexpr uint32_t DEFAULT_FLOOD_TIMER_SEC = 0;
+/*
+ * Default window scale advertised by the SYN proxy for the protected servers.
+ */
+static constexpr uint32_t DEFAULT_SYNPROXY_WSCALE = 7;

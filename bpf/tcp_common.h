@@ -2,8 +2,12 @@
  *	Tempesta xFW TCP code common for SYN proxy and SYN cookies
  *
  * The fixed advertisements match current host cookies: IPv4 MSS 536,
- * IPv6 MSS 1220, window scale 7 and TTL/hop limit 64.
- * FOR SYN PROXY PROTECTED BACKENDS MUST BE COMPATIBLE WITH WINDOW SCALE 7.
+ * IPv6 MSS 1220 and TTL/hop limit 64.
+ *
+ * The receive window scale is configured by the manager. The peer applies it
+ * to the windows of all the following segments, which are sent by the real
+ * receiver and are never rescaled, so it must be the scale of the local Linux
+ * TCP for host cookies and of the protected servers for the SYN proxy.
  *
  * Host cookies and SYN proxy write SYN-ACK options only into the received
  * packet's available space; neither grows a SYN to add options.
@@ -38,7 +42,6 @@
 #endif
 
 #define XFW_DEFAULT_TTL		64
-#define XFW_DEFAULT_WSCALE	7
 #define TCP_TS_HZ		1000
 
 static __always_inline __sum16
@@ -122,11 +125,13 @@ typedef struct {
  * absent or cannot fit, decline those features too. Encode only options that
  * we actually emit, so lack of space cannot change the final ACK's meaning.
  *
+ * @rcv_wscale	- receive window scale of the SYN-ACK sender.
+ *
  * @return option length in 32-bit words: 0/1 without TS, 4/5 with TS.
  */
 static __always_inline uint8_t
 tcp_cookie_write_opts(struct tcphdr *th, const void *data_end, uint16_t mss,
-		      const XfwTCPOpts *opts, bool ecn)
+		      uint8_t rcv_wscale, const XfwTCPOpts *opts, bool ecn)
 {
 	__be32 *o = (__be32 *)(th + 1);
 
@@ -152,7 +157,7 @@ tcp_cookie_write_opts(struct tcphdr *th, const void *data_end, uint16_t mss,
 	const bool wscale = opts->wscale_present && (void *)(o + 4) <= data_end;
 	if (wscale)
 		*o++ = bpf_htonl((TCPOPT_NOP << 24) | (TCPOPT_WSCALE << 16)
-				 | (TCPOPT_WSCALE_SZ << 8) | XFW_DEFAULT_WSCALE);
+				 | (TCPOPT_WSCALE_SZ << 8) | rcv_wscale);
 	/*
 	 * RFC 2018 2, 4: SACK Permitted belongs in SYNs; SACK use requires
 	 * peer permission. Preserve the offer in the timestamp cookie.
@@ -173,6 +178,15 @@ tcp_cookie_write_opts(struct tcphdr *th, const void *data_end, uint16_t mss,
 	 *
 	 * We can't use XfwGlobalCtx->ts_jiff as SYN cookies handoff operation
 	 * to the Linux TCP and has to provide monotonic time.
+	 *
+	 * With the default net.ipv4.tcp_timestamps=1, Linux adds a random
+	 * per-address-pair offset to every TSval and subtracts it from the
+	 * echoed value before decoding cookie bits
+	 * (see cookie_tcp_check() and tcp_established_options()).
+	 *
+	 * We require tcp_timestamps=2 (see Xfw::set_config() in the manager).
+	 * bpf_sk_assign_tcp_reqsk() works only at TC ingress, so it doesn't
+	 * fix the problem with no performance lost.
 	 */
 	const uint32_t now = tcp_clock_ms();
 	uint32_t ts = (now & ~0x3fU)
@@ -183,6 +197,7 @@ tcp_cookie_write_opts(struct tcphdr *th, const void *data_end, uint16_t mss,
 	*o++ = bpf_htonl(ts);
 	/* RFC 7323 3.2, 4.3: echo the received SYN's TSval, including zero. */
 	*o = opts->ts;
+
 	return wscale ? 5 : 4;
 }
 
@@ -218,11 +233,13 @@ tcp_segment_len(const XfwGlobalCtx *ctx, const struct tcphdr *th)
 /*
  * Build a header-only SYN-ACK after the caller validates the SYN and parses
  * its options. The host supplies its receive window; SYNPROXY supplies zero
- * until the backend handshake completes.
+ * until the backend handshake completes. Both supply the window scale of the
+ * receiver of the connection data.
  */
 static __always_inline int
 tcp_cookie_make_synack(XfwGlobalCtx *ctx, struct tcphdr *th, uint32_t cookie,
-		       uint16_t mss, __be16 window, const XfwTCPOpts *opts)
+		       uint16_t mss, __be16 window, uint8_t rcv_wscale,
+		       const XfwTCPOpts *opts)
 {
 	VERIFY_TRUE_OR_RETURN((void *)(th + 1) <= ctx->hdr_cur.end, -EINVAL);
 	const bool ipv4 = ctx->ipver == bpf_htons(ETH_P_IP);
@@ -257,7 +274,8 @@ tcp_cookie_make_synack(XfwGlobalCtx *ctx, struct tcphdr *th, uint32_t cookie,
 	*th = reply;
 
 	const uint8_t opt_words = tcp_cookie_write_opts(th, ctx->hdr_cur.end,
-							mss, opts, ecn);
+							mss, rcv_wscale, opts,
+							ecn);
 	const uint32_t tcp_len = sizeof(*th) + opt_words * 4;
 	VERIFY_TRUE_OR_RETURN((void *)th + tcp_len <= ctx->hdr_cur.end, -EINVAL);
 	th->doff = tcp_len / 4;
