@@ -486,6 +486,132 @@ INSTANTIATE_TEST_SUITE_P(
 	)
 );
 
+TEST(ParsesXfwConfig, TcpSynproxyUsesDefaultWindowScale)
+{
+	const std::string prog = "xfw{tcp_synproxy;}";
+	std::unique_ptr<TlProgConf> conf(
+		tcl_parse_full_conf(prog.c_str(), prog.length())
+	);
+	ASSERT_TRUE(conf);
+	ASSERT_TRUE(conf->prvt);
+	ASSERT_TRUE(conf->prvt->xfw_conf.has_value());
+
+	const auto &xfw = conf->prvt->xfw_conf.value();
+	ASSERT_TRUE(xfw.flags_.test(XfwConf::Opt::TCP_SYNPROXY_ON));
+	ASSERT_FALSE(xfw.flags_.test(XfwConf::Opt::TCP_SYNPROXY_OFF));
+	ASSERT_EQ(xfw.synproxy_wscale_, DEFAULT_SYNPROXY_WSCALE);
+}
+
+class ParsesTcpSynproxyWindowScale
+	: public ::testing::TestWithParam<unsigned>
+{
+};
+
+TEST_P(ParsesTcpSynproxyWindowScale, ValidConfiguration)
+{
+	const std::string prog = "xfw { tcp_synproxy wscale="
+				 + std::to_string(GetParam()) + "; }";
+	std::unique_ptr<TlProgConf> conf(
+		tcl_parse_full_conf(prog.c_str(), prog.length())
+	);
+	ASSERT_TRUE(conf);
+	ASSERT_TRUE(conf->prvt);
+	ASSERT_TRUE(conf->prvt->xfw_conf.has_value());
+
+	const auto &xfw = conf->prvt->xfw_conf.value();
+	ASSERT_TRUE(xfw.flags_.test(XfwConf::Opt::TCP_SYNPROXY_ON));
+	ASSERT_EQ(xfw.synproxy_wscale_, GetParam());
+}
+
+/* RFC 7323 2.3 limits the shift count to 14, zero disables the scaling. */
+INSTANTIATE_TEST_SUITE_P(
+	ValidValues,
+	ParsesTcpSynproxyWindowScale,
+	::testing::Values(0, 9, 14)
+);
+
+TEST(ParsesXfwConfig, WithDeleteTcpSynproxy)
+{
+	const std::string prog = "xfw{tcp_synproxy/del;}";
+	std::unique_ptr<TlProgConf> conf(
+		tcl_parse_full_conf(prog.c_str(), prog.length())
+	);
+	ASSERT_TRUE(conf);
+	ASSERT_TRUE(conf->prvt);
+	ASSERT_TRUE(conf->prvt->xfw_conf.has_value());
+
+	const auto &xfw = conf->prvt->xfw_conf.value();
+	ASSERT_TRUE(xfw.flags_.test(XfwConf::Opt::TCP_SYNPROXY_OFF));
+	ASSERT_FALSE(xfw.flags_.test(XfwConf::Opt::TCP_SYNPROXY_ON));
+}
+
+class RejectsInvalidTcpSynproxy
+	: public ::testing::TestWithParam<std::string>
+{
+};
+
+TEST_P(RejectsInvalidTcpSynproxy, InvalidConfiguration)
+{
+	const std::string prog = "xfw { tcp_synproxy" + GetParam() + " }";
+
+	std::unique_ptr<TlProgConf> conf(
+		tcl_parse_full_conf(prog.c_str(), prog.length())
+	);
+
+	ASSERT_FALSE(conf);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+	InvalidValues,
+	RejectsInvalidTcpSynproxy,
+	::testing::Values(
+		/* The shift count must be an integer in the range 0..14. */
+		" wscale=15;",
+		" wscale=-1;",
+		" wscale=7x;",
+		" wscale=;",
+		" wscale;",
+		/* Unknown attributes must be rejected. */
+		" wscale=7 mss=1460;",
+		" mss=1460;",
+		/* The rule has neither a name nor a body. */
+		"=name wscale=7;",
+		" wscale=7 {}",
+		/* Only one rule and only the delete operation are allowed. */
+		" wscale=7; tcp_synproxy wscale=8;",
+		"/add wscale=7;",
+		"/replace wscale=7;"
+	)
+);
+
+TEST(SerializesConfig, WithTcpSynproxyWindowScale)
+{
+	using namespace TempestaRPC;
+
+	const std::string prog = "xfw { tcp_synproxy wscale=9; }";
+	std::unique_ptr<TlProgConf> conf(
+		tcl_parse_full_conf(prog.c_str(), prog.length())
+	);
+	ASSERT_TRUE(conf);
+
+	flatbuffers::grpc::Message<TempestaRPC::Request> request =
+		build_set_config_request(*conf);
+
+	auto req = request.GetRoot();
+	ASSERT_TRUE(req);
+	ASSERT_EQ(req->records()->size(), 1);
+	ASSERT_EQ(req->records()->Get(0)->type(), ReqRecType_RRT_XFW_CFG);
+	auto xfw_cfg = req->records()->Get(0)->data_as_xfw_cfg();
+	ASSERT_TRUE(xfw_cfg);
+	ASSERT_TRUE(xfw_cfg->flags());
+
+	BitSet<XFWOpt, XFWOpt::XFWOpt_MAX> cflags;
+	ASSERT_TRUE(bitset_deserialize(*xfw_cfg->flags(), cflags));
+	ASSERT_TRUE(cflags.test(XFWOpt::XFWOpt_TCP_SYNPROXY_ON));
+	ASSERT_FALSE(cflags.test(XFWOpt::XFWOpt_TCP_SYNPROXY_OFF));
+	ASSERT_EQ(xfw_cfg->tcp_synproxy_wscale(), 9);
+}
+
 TEST(ParsesXfwConfig, WithEvaluationModeOn)
 {
 	const std::string prog = "xfw{evaluation_mode;}";

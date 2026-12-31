@@ -3,5 +3,6 @@
     "devices-mode": "native",
     "verbose": true,
     "sysctl-tcp-max-syn-backlog": 4096,
-    "sysctl-tcp-syncookies": 1
+    "sysctl-tcp-syncookies": 1,
+    "sysctl-tcp-timestamps": 2
 }

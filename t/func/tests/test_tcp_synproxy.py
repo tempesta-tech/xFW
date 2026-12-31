@@ -132,13 +132,14 @@ class ProxyWire:
             src=server.getsockname()[4], dst=gateway_mac(config.backend_interface_host)
         )
 
-    async def send_client(self, tcp, corrupt=None):
+    async def send_client(self, tcp, corrupt=None, trailer=b""):
         tcp.sport, tcp.dport = self.port, self.server_port
         frame = self.client_eth / self.ip(src=self.client_ip, dst=self.server_ip) / tcp
         if corrupt:
             frame = Ether(bytes(frame))
             frame[corrupt].chksum ^= 1
-        await asyncio.get_running_loop().sock_sendall(self.client, bytes(frame))
+        # The trailer follows the IP datagram like Ethernet padding does.
+        await asyncio.get_running_loop().sock_sendall(self.client, bytes(frame) + trailer)
 
     async def invalid_ack(self, cookie):
         # Changing a low bit can select another valid MSS index. Change
@@ -175,10 +176,10 @@ class ProxyWire:
             self.server, self.client_ip, self.server_ip, self.port, self.server_port, timeout
         )
 
-    async def challenge(self, seq, options=None, flags="S"):
+    async def challenge(self, seq, options=None, flags="S", trailer=b""):
         if options is None:
             options = [("MSS", 1460)]
-        await self.send_client(TCP(flags=flags, seq=seq, options=options))
+        await self.send_client(TCP(flags=flags, seq=seq, options=options), trailer=trailer)
         reply = await self.receive_client()
         assert reply is not None, "Missing SYN-ACK from XDP"
         assert str(reply.flags) in ("SA", "SAE")
@@ -197,7 +198,9 @@ class ProxyWire:
             assert check.chksum == ip.chksum
         return reply
 
-    async def connect(self, seq, backend_seq, options=None, cookie=None, expected_mss=None):
+    async def connect(
+        self, seq, backend_seq, options=None, cookie=None, expected_mss=None, before_synack=None
+    ):
         if cookie is None:
             cookie = await self.challenge(seq, options)
         assert await self.receive_server(timeout=0.05) is None
@@ -212,7 +215,8 @@ class ProxyWire:
         if "SAckOK" in negotiated:
             server_options.append(("SAckOK", b""))
         if "WScale" in negotiated:
-            server_options.append(("WScale", 7))
+            # The proxy must advertise the window scale of the server.
+            server_options.append(("WScale", negotiated["WScale"]))
         await self.send_client(
             TCP(flags="A", seq=self.client_seq, ack=self.proxy_seq, options=ack_options)
         )
@@ -224,13 +228,16 @@ class ProxyWire:
         assert ("SAckOK" in dict(syn.options)) == ("SAckOK" in negotiated)
         if "WScale" in negotiated:
             assert dict(syn.options)["WScale"] == dict(options)["WScale"]
+        if before_synack:
+            await before_synack()
         await self.send_server(
             TCP(flags="SA", seq=backend_seq, ack=self.client_seq, options=server_options)
         )
         _assert_segment(await self.receive_server(), "A", self.client_seq, backend_seq + 1)
         update = await self.receive_client()
         _assert_segment(update, "A", self.proxy_seq, self.client_seq)
-        assert update.window > 0
+        # Linux scales the server window only by the shift of the server.
+        assert update.window == TCP().window >> negotiated.get("WScale", 0)
         return cookie
 
     async def reset(self):
@@ -506,6 +513,30 @@ async def test_synack_options(wire, synproxy, metric_analyzer):
         assert await wire.receive_server() is None
 
 
+@pytest.mark.parametrize("wire", [2], indirect=True)
+async def test_window_scale(wire, synproxy):
+    """Advertise the configured window scale of the protected servers."""
+    options = [("MSS", 1460), ("NOP", None), ("WScale", 6), ("Timestamp", (CLIENT_TS, 0))]
+
+    async def advertised(seq):
+        return dict((await wire.challenge(seq, options)).options)["WScale"]
+
+    assert await advertised(10000) == 7
+    for seq, wscale in ((11000, 0), (12000, 14)):
+        await synproxy.rules_patch(f"xfw {{ tcp_synproxy wscale={wscale}; }}")
+        assert await advertised(seq) == wscale
+    # The rule replaces the previous one, so a missing attribute is the default.
+    await synproxy.rules_patch("xfw { tcp_synproxy; }")
+    assert await advertised(13000) == 7
+
+    await synproxy.rules_patch("xfw { tcp_synproxy wscale=9; }")
+    # A patch omitting tcp_synproxy must preserve the configured scale.
+    await synproxy.rules_patch("xfw { tcp_flow_filter; }")
+    cookie = await wire.connect(seq=14000, backend_seq=20000, options=options)
+    assert dict(cookie.options)["WScale"] == 9
+    await wire.reset()
+
+
 async def test_invalid_syns(wire, synproxy, metric_analyzer):
     # Use a four-byte option area with deliberately inconsistent option
     # lengths. Scapy still computes a valid checksum for the whole SYN.
@@ -530,6 +561,23 @@ async def test_invalid_syns(wire, synproxy, metric_analyzer):
     async with metric_analyzer.expected_metrics_diff(synproxy, expected):
         for tcp, corrupt in packets:
             await wire.send_client(tcp, corrupt)
+        assert await wire.receive_client() is None
+        assert await wire.receive_server() is None
+
+
+async def test_syn_padding_is_not_payload(wire, synproxy, metric_analyzer):
+    """The anomaly filter must not take Ethernet padding for TCP data."""
+    await synproxy.rules_patch("xfw { tcp_anomaly_filter syn_with_payload; }")
+    expected = PrometheusMetricsDiff(
+        xfw_synproxy_generated_packets=1,
+        xfw_synproxy_failed_packets=0,
+        xfw_synproxy_failed_bytes=0,
+    )
+    async with metric_analyzer.expected_metrics_diff(synproxy, expected):
+        # An IPv4 SYN with only MSS is two bytes shorter than the minimum frame.
+        await wire.challenge(10000, trailer=bytes(2))
+        # The filter drops real data before the proxy can count a failure.
+        await wire.send_client(TCP(flags="S", seq=11000, options=[("MSS", 1460)]) / b"x")
         assert await wire.receive_client() is None
         assert await wire.receive_server() is None
 
@@ -629,6 +677,62 @@ async def test_patch_during_handshake(synproxy, wire, metric_analyzer):
         # The old cookie still completes the proxied handshake.
         await wire.connect(seq=10000, backend_seq=20000, cookie=cookie)
         await wire.reset()
+
+
+@pytest.mark.parametrize("wire", [3], indirect=True)
+async def test_duplicate_syn_during_server_handshake(wire, synproxy, metric_analyzer):
+    """A repeated SYN must not replace the cookie ISN saved by Linux SYNPROXY."""
+    seq = 10000
+
+    async def duplicate_syn():
+        expected = PrometheusMetricsDiff(
+            xfw_synproxy_generated_packets=0,
+            xfw_synproxy_received_packets=0,
+            xfw_synproxy_failed_packets=1,
+            xfw_synproxy_failed_bytes=58 if wire.ip is IP else 78,
+        )
+        async with metric_analyzer.expected_metrics_diff(synproxy, expected):
+            await wire.send_client(TCP(flags="S", seq=seq, options=[("MSS", 1460)]))
+            assert await wire.receive_client() is None
+            assert await wire.receive_server() is None
+
+    # The server has not answered the SYN of the proxy yet.
+    cookie = await wire.connect(seq=seq, backend_seq=20000, before_synack=duplicate_syn)
+
+    # Linux still translates the server data to the acknowledged cookie.
+    await wire.send_server(TCP(flags="PA", seq=20001, ack=seq + 1) / b"pong")
+    data = await wire.receive_client()
+    _assert_segment(data, "PA", cookie.seq + 1, seq + 1)
+    assert bytes(data.payload) == b"pong"
+    await wire.reset()
+
+
+@pytest.mark.parametrize("wire", [4], indirect=True)
+async def test_flow_filter_ack(wire, synproxy, metric_analyzer):
+    """A valid cookie ACK adds the flow, whose ACKs pass until it is reset."""
+    await synproxy.rules_patch("xfw { tcp_flow_filter; }")
+    cookie = await wire.challenge(10000)
+    expected = PrometheusMetricsDiff(
+        xfw_synproxy_generated_packets=0,
+        xfw_synproxy_received_packets=1,
+        xfw_synproxy_failed_packets=1,
+        xfw_synproxy_failed_bytes=54 if wire.ip is IP else 74,
+    )
+    async with metric_analyzer.expected_metrics_diff(synproxy, expected):
+        # Neither a flow nor a connection exists: the cookie decides.
+        await wire.invalid_ack(cookie)
+        assert await wire.receive_server() is None
+        await wire.connect(seq=10000, backend_seq=20000, cookie=cookie)
+
+        # The valid cookie ACK added the flow. Its ACKs are not cookies.
+        ack = TCP(flags="A", seq=wire.client_seq, ack=wire.proxy_seq)
+        await wire.send_client(ack.copy())
+        _assert_segment(await wire.receive_server(), "A", 10001, 20001)
+
+        # The reset removes the flow, so the same ACK is unknown again.
+        await wire.reset()
+        await wire.send_client(ack.copy())
+        assert await wire.receive_server() is None
 
 
 async def test_evaluation_rejected_while_active_or_retiring(synproxy):

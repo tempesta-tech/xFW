@@ -36,8 +36,13 @@ typedef struct XfwRulesCfgTcpFlow {
 	bool			enabled;
 } XfwRulesCfgTcpFlow;
 
+/**
+ * @wscale	- receive window scale advertised in cookie SYN-ACKs, must be
+ *		  the scale used by the protected servers
+ */
 typedef struct XfwRulesCfgSynproxy {
 	bool			enabled;
+	uint8_t			wscale;
 } XfwRulesCfgSynproxy;
 
 typedef struct XfwRulesCfgDns {
@@ -54,6 +59,7 @@ typedef struct XfwRulesCfgSyncookie {
 	uint64_t		passive_timer_jiff; /* In jiffies */
 	uint64_t		flood_timer_jiff; /* In jiffies */
 	bool			enabled;
+	uint8_t			wscale; /* Linux receive window scale */
 } XfwRulesCfgSyncookie;
 
 DECLARE_BITSET64(XfwSupportedProtocolsBitset, XFW_SUPPORTED_PROTOCOL_MAX);

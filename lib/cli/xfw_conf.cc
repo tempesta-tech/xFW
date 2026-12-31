@@ -66,6 +66,11 @@ std::ostream& operator<<(std::ostream &os, const XfwConf &obj) noexcept
 		   << "\n";
 	}
 
+	if (obj.flags_.test(XfwConf::Opt::TCP_SYNPROXY_ON)) {
+		os << "tcp_synproxy: wscale="
+		   << static_cast<unsigned>(obj.synproxy_wscale_) << "\n";
+	}
+
 	os << "flags: " << obj.flags_ << "\nnet_rules_={\n";
 	for (auto it = obj.net_rules_.begin(); it != obj.net_rules_.end(); ++it) {
 		bool is_last = std::next(it) == obj.net_rules_.end();

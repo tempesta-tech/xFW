@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <numeric>
 
+#include "../bpf_uapi/limits.h"
 #include "../bpf_uapi/tcp_anomaly_features.h"
 #include "../lib/proto/bitset_helper.hh"
 #include "../lib/bitset.hh"
@@ -543,6 +544,12 @@ XfwConfigUpdater::prepare_synproxy_filter()
 	verify(!(on && off), "Conflicting tcp_synproxy flags");
 	if (on || off)
 		config_.synproxy_enabled_ = on;
+	if (on) {
+		verify(msg_.tcp_synproxy_wscale() <= XFW_MAX_TCP_WSCALE,
+		       "tcp_synproxy window scale must not exceed {}",
+		       XFW_MAX_TCP_WSCALE);
+		config_.synproxy_wscale_ = msg_.tcp_synproxy_wscale();
+	}
 }
 
 void

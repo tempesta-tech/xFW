@@ -3,6 +3,7 @@
 import abc
 import asyncio
 import random
+import socket
 import time
 from typing import AsyncGenerator
 
@@ -10,7 +11,7 @@ import pytest
 from freezegun import freeze_time
 from scapy.layers.inet import TCP
 
-from config import ConfigSettings
+from config import ConfigSettings, TestingModel
 from framework.asyn import (
     TcpIpV4RawClient,
     TcpIpV6RawClient,
@@ -311,6 +312,16 @@ async def test_normal_connection(
         assert await tcp_raw_client.close_connection() is True
 
 
+async def accepted_rcv_wscale(tcp_server: TcpServer) -> int:
+    """Return the receive window shift of the last accepted connection."""
+    async with asyncio.timeout(1):
+        while not tcp_server.transports:
+            await asyncio.sleep(0.01)
+    accepted = tcp_server.transports[-1].get_extra_info("socket")
+    # tcpi_snd_wscale and tcpi_rcv_wscale share the 7th byte of struct tcp_info.
+    return accepted.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 7)[6] >> 4
+
+
 @pytest.mark.not_in_fast_mode
 @pytest.mark.parametrize(
     "ip_version,send_options,expected_options",
@@ -327,7 +338,7 @@ async def test_normal_connection(
             [
                 ("MSS", 536),
                 ("NOP", None),
-                ("WScale", 7),
+                ("WScale", None),
                 ("SAckOK", b""),
                 ("Timestamp", (0x16, 1767225600)),
             ],
@@ -345,7 +356,7 @@ async def test_normal_connection(
             [
                 ("MSS", 1220),
                 ("NOP", None),
-                ("WScale", 7),
+                ("WScale", None),
                 ("SAckOK", b""),
                 ("Timestamp", (0x16, 1767225600)),
             ],
@@ -466,9 +477,11 @@ async def test_syncookie_with_options(
     tcp_ip4_raw_client: TcpRawClient,
     tcp_ip6_raw_client: TcpRawClient,
     metric_analyzer,
+    config: ConfigSettings,
 ):
     tcp_server = locals()[f"tcp_{ip_version}_server"]
     tcp_raw_client = locals()[f"tcp_{ip_version}_raw_client"]
+    rcv_wscale = None
 
     await tcp_server.start()
     await tcp_raw_client.start()
@@ -511,14 +524,27 @@ async def test_syncookie_with_options(
             syn_ack, "SA"
         ), f"Unexpected reply flags {syn_ack.flags}; expected SA"
 
-        await tcp_raw_client.send_packet(TCP(flags="A"))
+        # Linux decodes the options of the cookie SYN-ACK from the echoed TSval.
+        timestamp = dict(syn_ack.options).get("Timestamp")
+        ack_options = [("Timestamp", (timestamp[1] + 1, timestamp[0]))] if timestamp else []
+        await tcp_raw_client.send_packet(TCP(flags="A", options=ack_options))
+        # The accepted socket is reachable only if the server runs here.
+        if config.testing_model == TestingModel.same_host:
+            rcv_wscale = await accepted_rcv_wscale(tcp_server)
         assert await tcp_raw_client.close_connection() is True
 
-    # TSval high bits are the TCP clock; expected lists only cookie flags in the low 6 bits.
-    received_options = [
-        (name, (value[0] & 0x3F, value[1]) if name == "Timestamp" else value)
-        for name, value in syn_ack.options
-    ]
+    received_options = []
+    for name, value in syn_ack.options:
+        if name == "Timestamp":
+            # TSval high bits are the TCP clock; expected lists only cookie
+            # flags in the low 6 bits.
+            value = (value[0] & 0x3F, value[1])
+        elif name == "WScale":
+            # Linux never rescales the windows of the accepted connection,
+            # so xFW must advertise exactly the shift which Linux uses.
+            assert rcv_wscale is None or value == rcv_wscale
+            value = None
+        received_options.append((name, value))
     assert expected_options == received_options
 
 

@@ -14,6 +14,7 @@
 #include "bitset_tools.h"
 #include "filter.h"
 #include "parsing_helpers.h"
+#include "tcp_common.h"
 
 static __always_inline int
 tcp_anomaly_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
@@ -49,8 +50,12 @@ tcp_anomaly_filter(const XfwGlobalCtx *ctx, struct tcphdr *th)
 		     && th->doff <= 5))
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_TCP_ANOM_SYN_NO_OPTIONS);
 
+	/*
+	 * Use the length declared by IP: a frame shorter than the Ethernet
+	 * minimum is padded after the TCP header.
+	 */
 	if (unlikely(ctx->cfg->rules.tcp_anomaly.syn_with_payload_enabled
-		     && (void *)th + th->doff * 4 < ctx->hdr_cur.end))
+		     && tcp_segment_len(ctx, th) > th->doff * 4))
 		return XFW_MAKE_CTX_DROP(ctx, XFW_DROP_TCP_ANOM_SYN_HAS_DATA);
 
 	if (unlikely(ctx->cfg->rules.tcp_anomaly.syn_seqno_enabled

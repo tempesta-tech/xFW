@@ -464,7 +464,7 @@ load_bpf()
 	fi
 
 	sysctl -w net.core.bpf_jit_enable=1 >/dev/null
-	for opt in tcp_syncookies tcp_max_syn_backlog; do
+	for opt in tcp_syncookies tcp_max_syn_backlog tcp_timestamps; do
 		local key="sysctl-${opt//_/-}"
 		if [[ -v "cfg[$key]" ]]; then
 			sysctl -w "net.ipv4.$opt=${cfg[$key]}" >/dev/null

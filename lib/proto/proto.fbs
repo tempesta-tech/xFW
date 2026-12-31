@@ -184,6 +184,8 @@ table XFWCfg {
 	ratelimits: [Ratelimit];
 	defaults: [DefaultAction];
 	tcp_anomaly: TcpAnomaly;
+	// Used with the TCP_SYNPROXY_ON flag only.
+	tcp_synproxy_wscale: uint8;
 }
 
 // Tempesta FW configuration

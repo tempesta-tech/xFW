@@ -9,6 +9,8 @@
 #pragma once
 
 #define XFW_MAX_PORTS				65535
+/* The maximum TCP window scale shift, RFC 7323 2.3. */
+#define XFW_MAX_TCP_WSCALE			14
 #define XFW_MAX_SRC_IP_RULES			3000000
 #define XFW_MAX_SRC_RATE_LIMITER_BUCKETS	1000000 /* LRU */
 #define XFW_MAX_DNS_QRS_TRACKER_BUCKETS		1000000 /* LRU */

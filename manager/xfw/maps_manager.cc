@@ -345,7 +345,10 @@ BpfMapsManager::set_simple_rules(const XfwConfig &config)
 			secs_to_jiffies(data.flood_timer_sec_);
 		cfg.rules.syncookie.passive_timer_jiff =
 			secs_to_jiffies(data.passive_timer_sec_);
+		cfg.rules.syncookie.wscale = data.wscale_;
 	}
+	if (config.synproxy_wscale_.has_value())
+		cfg.rules.synproxy.wscale = config.synproxy_wscale_.value();
 	cfg.rules.tcp_syn_drop.enabled = config.tcp_syn_drop_filter_.has_value();
 	if (cfg.rules.tcp_syn_drop.enabled) {
 		auto msecs_to_jiffies = [this](uint64_t msecs) {

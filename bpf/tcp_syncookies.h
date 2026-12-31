@@ -244,7 +244,7 @@ tcp_syncookies_syn_filter(XfwGlobalCtx *ctx, struct tcphdr *th)
 
 	r = tcp_cookie_make_synack(ctx, th, (uint32_t)seq_mss,
 				   (uint16_t)(seq_mss >> 32), XFW_DEFAULT_WINDOW,
-				   &opts);
+				   ctx->cfg->rules.syncookie.wscale, &opts);
 	if (unlikely(r)) {
 		count_traffic_stat(ctx, XFW_SYNCOOKIE_FAILED);
 		return XFW_MAKE_CTX_DROP_EXT(ctx, XFW_DROP_SYNCOOKIE_FAILED,
