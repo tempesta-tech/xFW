@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: (c) 2026 Tempesta Technologies, Inc.
+# SPDX-FileCopyrightText: (c) 2026-2027 Tempesta Technologies, Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 import abc
 import asyncio
@@ -818,7 +818,9 @@ async def test_passive_mode(
 
 _HANDSHAKE_NUM = 2000
 
-# 2 flood client and 1 handshake
+# The two flood clients send only SYNs. Only the normal client completes a
+# handshake. Linux counts SyncookiesFailed across the entire network namespace,
+# so check failures on the xFW interface and data delivery to the test listener.
 _FLOOD_GENERATED = _HANDSHAKE_NUM * 2 + 1
 _FLOOD_GENERATED_DELTA = 500
 _FLOOD_GENERATED_MAX_VALUE = [
@@ -840,12 +842,11 @@ _FLOOD_GENERATED_MIN_VALUE = [0, _FLOOD_GENERATED_DELTA]
             PrometheusMetricsDiff(
                 xfw_syncookie_generated_packets=_FLOOD_GENERATED_MAX_VALUE,
                 xfw_syncookie_received_packets=_FLOOD_GENERATED_MIN_VALUE,
-                xfw_syncookie_failed_packets=_FLOOD_GENERATED_MIN_VALUE,
+                xfw_syncookie_failed_packets=0,
             ),
             KernelMetricsDiff(
                 syncookie_sent=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_recv=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_failed=_FLOOD_GENERATED_MIN_VALUE,
+                syncookie_recv=[1, _FLOOD_GENERATED_DELTA],
             ),
             id="flood-bad",
         ),
@@ -857,12 +858,11 @@ _FLOOD_GENERATED_MIN_VALUE = [0, _FLOOD_GENERATED_DELTA]
             PrometheusMetricsDiff(
                 xfw_syncookie_generated_packets=_FLOOD_GENERATED_MAX_VALUE,
                 xfw_syncookie_received_packets=_FLOOD_GENERATED_MIN_VALUE,
-                xfw_syncookie_failed_packets=_FLOOD_GENERATED_MIN_VALUE,
+                xfw_syncookie_failed_packets=0,
             ),
             KernelMetricsDiff(
                 syncookie_sent=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_recv=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_failed=_FLOOD_GENERATED_MIN_VALUE,
+                syncookie_recv=[1, _FLOOD_GENERATED_DELTA],
             ),
             id="flood-ok-1",
         ),
@@ -874,12 +874,11 @@ _FLOOD_GENERATED_MIN_VALUE = [0, _FLOOD_GENERATED_DELTA]
             PrometheusMetricsDiff(
                 xfw_syncookie_generated_packets=_FLOOD_GENERATED_MAX_VALUE,
                 xfw_syncookie_received_packets=_FLOOD_GENERATED_MIN_VALUE,
-                xfw_syncookie_failed_packets=_FLOOD_GENERATED_MIN_VALUE,
+                xfw_syncookie_failed_packets=0,
             ),
             KernelMetricsDiff(
                 syncookie_sent=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_recv=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_failed=_FLOOD_GENERATED_MIN_VALUE,
+                syncookie_recv=[1, _FLOOD_GENERATED_DELTA],
             ),
             id="flood-ok-15",
         ),
@@ -891,12 +890,11 @@ _FLOOD_GENERATED_MIN_VALUE = [0, _FLOOD_GENERATED_DELTA]
             PrometheusMetricsDiff(
                 xfw_syncookie_generated_packets=_FLOOD_GENERATED_MAX_VALUE,
                 xfw_syncookie_received_packets=_FLOOD_GENERATED_MIN_VALUE,
-                xfw_syncookie_failed_packets=_FLOOD_GENERATED_MIN_VALUE,
+                xfw_syncookie_failed_packets=0,
             ),
             KernelMetricsDiff(
                 syncookie_sent=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_recv=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_failed=_FLOOD_GENERATED_MIN_VALUE,
+                syncookie_recv=[1, _FLOOD_GENERATED_DELTA],
             ),
             id="flood-ok-1000",
         ),
@@ -908,12 +906,11 @@ _FLOOD_GENERATED_MIN_VALUE = [0, _FLOOD_GENERATED_DELTA]
             PrometheusMetricsDiff(
                 xfw_syncookie_generated_packets=_FLOOD_GENERATED_MIN_VALUE,
                 xfw_syncookie_received_packets=_FLOOD_GENERATED_MIN_VALUE,
-                xfw_syncookie_failed_packets=_FLOOD_GENERATED_MIN_VALUE,
+                xfw_syncookie_failed_packets=0,
             ),
             KernelMetricsDiff(
                 syncookie_sent=_FLOOD_GENERATED_MAX_VALUE,
-                syncookie_recv=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_failed=_FLOOD_GENERATED_MIN_VALUE,
+                syncookie_recv=[1, _FLOOD_GENERATED_DELTA],
             ),
             id="passive-bad",
         ),
@@ -925,12 +922,11 @@ _FLOOD_GENERATED_MIN_VALUE = [0, _FLOOD_GENERATED_DELTA]
             PrometheusMetricsDiff(
                 xfw_syncookie_generated_packets=_FLOOD_GENERATED_MIN_VALUE,
                 xfw_syncookie_received_packets=_FLOOD_GENERATED_MIN_VALUE,
-                xfw_syncookie_failed_packets=_FLOOD_GENERATED_MIN_VALUE,
+                xfw_syncookie_failed_packets=0,
             ),
             KernelMetricsDiff(
                 syncookie_sent=_FLOOD_GENERATED_MAX_VALUE,
-                syncookie_recv=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_failed=_FLOOD_GENERATED_MIN_VALUE,
+                syncookie_recv=[1, _FLOOD_GENERATED_DELTA],
             ),
             id="passive-ok-1",
         ),
@@ -942,12 +938,11 @@ _FLOOD_GENERATED_MIN_VALUE = [0, _FLOOD_GENERATED_DELTA]
             PrometheusMetricsDiff(
                 xfw_syncookie_generated_packets=_FLOOD_GENERATED_MIN_VALUE,
                 xfw_syncookie_received_packets=_FLOOD_GENERATED_MIN_VALUE,
-                xfw_syncookie_failed_packets=_FLOOD_GENERATED_MIN_VALUE,
+                xfw_syncookie_failed_packets=0,
             ),
             KernelMetricsDiff(
                 syncookie_sent=_FLOOD_GENERATED_MAX_VALUE,
-                syncookie_recv=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_failed=_FLOOD_GENERATED_MIN_VALUE,
+                syncookie_recv=[1, _FLOOD_GENERATED_DELTA],
             ),
             id="passive-ok-15",
         ),
@@ -959,12 +954,11 @@ _FLOOD_GENERATED_MIN_VALUE = [0, _FLOOD_GENERATED_DELTA]
             PrometheusMetricsDiff(
                 xfw_syncookie_generated_packets=_FLOOD_GENERATED_MIN_VALUE,
                 xfw_syncookie_received_packets=_FLOOD_GENERATED_MIN_VALUE,
-                xfw_syncookie_failed_packets=_FLOOD_GENERATED_MIN_VALUE,
+                xfw_syncookie_failed_packets=0,
             ),
             KernelMetricsDiff(
                 syncookie_sent=_FLOOD_GENERATED_MAX_VALUE,
-                syncookie_recv=_FLOOD_GENERATED_MIN_VALUE,
-                syncookie_failed=_FLOOD_GENERATED_MIN_VALUE,
+                syncookie_recv=[1, _FLOOD_GENERATED_DELTA],
             ),
             id="passive-ok-1000",
         ),
@@ -1009,6 +1003,8 @@ async def test_normal_connection_under_flood(
             assert (
                 await tcp_raw_client.handshake() is True
             ), "Normal client can not establish tcp connection"
+            assert await tcp_raw_client.send_data("ping\n")
+            assert await tcp_server.receive_message() == "ping\n"
             assert (
                 await tcp_raw_client.close_connection() is True
             ), "Normal client can not close tcp connection"
