@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: (c) 2026 Tempesta Technologies, Inc.
+# SPDX-FileCopyrightText: (c) 2026-2027 Tempesta Technologies, Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 import asyncio
 import json
@@ -92,8 +92,15 @@ async def test_icmp(
     await udp_server.start()
     await icmp_raw_client.start()
 
+    # Neighbor Discovery can hit the same ICMPv6 rule as the Echo Request.
+    if not icmp_raw_client.is_ip4:
+        await udp_server.setup_static_neighbors(icmp_raw_client)
+
     async with metric_analyzer.track_clickhouse_metric(
-        clickhouse_client, ip_to_search=icmp_raw_client.ip_clickhouse, expected_bit=expected_metric
+        clickhouse_client,
+        ip_to_search=icmp_raw_client.ip_clickhouse,
+        expected_bit=expected_metric,
+        expected_packets=1,
     ):
         await icmp_raw_client.ping()
         assert await icmp_raw_client.receive_block()

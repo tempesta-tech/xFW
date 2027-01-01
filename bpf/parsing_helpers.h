@@ -346,9 +346,9 @@ parse_tcphdr(XfwHdrCursor *cur, struct tcphdr **tcphdr)
 	CUR_ADVANCE(cur, len, -EINVAL);
 	*tcphdr = h;
 
-	XFW_CTX_DBG("TCP header parsed:%s%s%s%s sport=%d, dport=%d",
-		    h->syn ? " SYN" : "", h->ack ? " ACK" : "",
-		    h->fin ? " FIN" : "", h->rst ? " RST" : "",
+	/* Formatting each flag separately multiplies the verifier states. */
+	XFW_CTX_DBG("TCP header parsed: flags=0x%x sport=%d, dport=%d",
+		    (uint8_t)(bpf_ntohl(tcp_flag_word(h)) >> 16),
 		    bpf_ntohs(h->source), bpf_ntohs(h->dest));
 
 	return len;
